@@ -45,6 +45,11 @@ label{display:block;color:var(--dim);font-size:13px;margin:12px 0 4px}
 .ok{color:var(--acc)}.wn{color:var(--warn)}
 .empty{margin:auto;text-align:center;color:var(--dim)}
 #comp{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line)}
+.ov .card{max-height:92vh;overflow:auto}
+a.btn{display:inline-block;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--txt);text-decoration:none}
+a.btn:hover{border-color:var(--acc)}
+.raw{font-family:ui-monospace,Menlo,monospace;font-size:11px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:130px;overflow:auto;word-break:break-all;margin-top:6px;user-select:all}
+.chk{font-size:13px;margin-top:4px}
 .ov{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;padding:16px;z-index:5}
 .fp{font-family:ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;word-break:break-all;user-select:all}
 .row{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
@@ -349,6 +354,8 @@ function connect(room) {
     let m; try { m = await open(room, o.message); } catch { return; }   // drop anything that fails auth
     if (room.seen.has(m.nonce)) return;
     room.seen.add(m.nonce);
+    (room.raws ||= []).push({ raw: o.message, user: m.user, text: m.text, ctl: !!m.x });   // for the Relay inspector
+    if (room.raws.length > 6) room.raws.shift();
     const pins = (V.vault.pins[room.topic] ||= {});
     if (!pins[m.user]) { pins[m.user] = m.fp; persist(); }
     m.warn = pins[m.user] !== m.fp;
@@ -372,6 +379,7 @@ function renderApp() {
       h('div', { id: 'top' }, h('button', { id: 'menu', onclick: () => $('side').classList.add('open') }, '☰'),
         h('span', { class: 't', id: 'title' }, ''), h('span', { class: 'dot', id: 'dot' }),
         h('button', { onclick: () => cur && inviteDialog(cur) }, 'Invite'),
+        h('button', { onclick: () => cur && relayDialog(cur) }, 'Relay'),
         h('button', { onclick: leave }, 'Leave')),
       h('div', { id: 'msgs' }),
       h('form', { id: 'comp', onsubmit: send },
@@ -606,6 +614,39 @@ function inviteDialog(room) {
     h('div', { class: 'fp' }, code),
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => copy(code) }, 'Copy code'),
       ...(web ? [h('button', { onclick: () => copy(web) }, 'Copy link')] : [])));
+}
+function relayDialog(room) {
+  const server = V.vault.server.replace(/\/+$/, '');
+  const url = `${server}/${room.topic}`;
+  const curl = `curl -s "${url}/json?poll=1&since=all"`;
+  const rows = (room.raws || []).slice().reverse();
+  // sanity check: does the raw envelope the relay holds contain this message's username or text in the clear?
+  const leaks = r => {
+    const bad = [];
+    if (r.user.length >= 4 && r.raw.includes(r.user)) bad.push('username');
+    if (r.text.length >= 4 && r.raw.includes(r.text)) bad.push('message text');
+    return bad;
+  };
+  const checks = rows.map(r => {
+    const bad = leaks(r);
+    const label = (r.ctl ? 'image notice' : 'text message') + ' · ' + r.raw.length + ' bytes on the relay';
+    return h('div', { class: 'chk ' + (bad.length ? 'wn' : 'ok') },
+      bad.length ? '✗ ' + label + ' — ' + bad.join(' and ') + ' visible in clear!' : '✓ ' + label + ' — no username or text visible');
+  });
+  const sample = rows.length ? rows[0].raw : '';
+  modal(h('div', { class: 'logo' }, 'RELAY'),
+    h('label', {}, 'Server'), h('div', { class: 'fp' }, server),
+    h('label', {}, 'Channel (topic) for this room'), h('div', { class: 'fp' }, room.topic),
+    h('p', { class: 'sub' }, 'Derived from your room secret with HKDF-SHA256 (128 bits), so it can\'t be guessed and doesn\'t reveal the room name or the secret. It works as the room\'s address: don\'t post it publicly. Anyone who has it can see the scrambled traffic and post junk, but can\'t read or forge messages.'),
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', onclick: () => copy(room.topic) }, 'Copy topic'),
+      h('a', { class: 'btn', href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Open in ntfy'),
+      h('button', { onclick: () => copy(curl) }, 'Copy curl')),
+    h('label', {}, 'What the relay is holding (latest ' + (rows.length || 0) + ' messages)'),
+    ...(rows.length ? checks : [h('div', { class: 'sub' }, 'Nothing received yet. Send a message, then reopen this.')]),
+    ...(sample ? [h('div', { class: 'sub', style: 'margin-top:10px' }, 'Newest raw envelope, exactly as ntfy stores it:'), h('div', { class: 'raw' }, sample)] : []),
+    h('p', { class: 'sub' }, 'To check it yourself, open the topic in ntfy (or run the curl command) and compare. You should see only the fields v, e, n, c, p, s with random-looking base64 and no readable names or text. The check above is a sanity test, not a proof.'),
+    h('p', { class: 'sub' }, 'What ntfy can still see: your IP address, when you send, and roughly how big each message is. Use a VPN/Tor or self-host ntfy if that matters.'));
 }
 function peerDialog(m) {
   const me = m.fp === V.myFp;

@@ -80,6 +80,10 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   const png = path.join(os.tmpdir(), 'vathur-e2e.png');
   fs.writeFileSync(png, Buffer.from(dataUrl.split(',')[1], 'base64'));
 
+  // ---- plain text first (used by the Relay inspector checks) ----
+  await B.fill('#inp', 'secret hello from wraith'); await B.press('#inp', 'Enter');
+  await A.waitForSelector('.m .x:has-text("secret hello from wraith")', { timeout: 15000 });
+
   // ---- send ----
   await A.setInputFiles('#file', png);
   await B.waitForSelector('.m .note:has-text("is sending an image")', { timeout: 20000 });
@@ -102,6 +106,20 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   await A.waitForSelector('.m img.pic', { timeout: 30000 });
   ok(await A.locator('.m .warnbox').count() === 1, 'sender also sees the warning');
 
+  // ---- Relay inspector ----
+  await B.click('#top >> text=Relay');
+  await B.waitForSelector('.ov .raw');
+  const dlg = await text(B, '.ov .card');
+  const realTopic = log[0][0].slice(1);
+  ok(/^vathur-[0-9a-f]{32}$/.test(realTopic) && dlg.includes(realTopic), 'Relay dialog shows the exact topic the relay is using');
+  ok((await B.locator('.ov .chk.ok').count()) >= 2 && (await B.locator('.ov .chk.wn').count()) === 0, 'live check: relay envelopes contain no username or text');
+  ok(/"v":1/.test(await text(B, '.ov .raw')) && !/wraith|ghost|secret hello/.test(await text(B, '.ov .raw')), 'raw envelope shown is opaque (no names or text)');
+  ok((await B.locator('.ov a.btn').getAttribute('href')) === 'https://ntfy.sh/' + realTopic, '"Open in ntfy" links to the room topic');
+  ok(/can still see: your IP/.test(dlg), 'dialog is upfront about metadata the relay still sees');
+  ok(!dlg.includes(code.replace('VATHUR1:', '')), 'room secret is never displayed in the Relay dialog');
+  await B.screenshot({ path: path.join(os.tmpdir(), 'vathur-e2e-relay.png') });
+  await B.evaluate(() => document.querySelectorAll('.ov').forEach(o => o.remove()));
+
   // ---- malicious / broken control messages from a room member ----
   const inject = (p, x) => p.evaluate(async x => { await post(cur, await seal(cur, '', V.ident, Date.now(), x)); }, x);
   const KEY = 'A'.repeat(43);
@@ -120,7 +138,7 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   await inject(A, { k: 'img', id: 'short' });
   await B.waitForTimeout(4000);
   const nMsgs = await B.locator('.m').count();
-  ok(nMsgs === 4, 'invalid control messages are dropped silently (4 image entries, got ' + nMsgs + ')');
+  ok(nMsgs === 5, 'invalid control messages are dropped silently (1 text + 4 image entries, got ' + nMsgs + ')');
 
   // ---- tampered file ----
   state.tamper = true;
