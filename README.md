@@ -30,6 +30,15 @@ Does **not** provide:
 - **Hard guarantees on identity.** A new member's key is trusted on first sight until you verify the fingerprint.
 - **Audited code.** It uses the browser's Web Crypto only, but this project has not had an independent review.
 
+## ntfy.sh and "Failed to fetch"
+
+The ntfy docs state: *"ntfy.sh blocks publishing from web pages on other websites, with or without an access token."* A page opened from a file, GitHub Pages or anywhere other than ntfy.sh itself can **read** a topic (the live stream works, the dot is green) but the browser refuses to read the reply to a **publish**, so `fetch()` fails with "Failed to fetch". The ntfy.sh web app itself is unaffected because it is the same site.
+
+What VATHUR does about it:
+- **Text.** If a send fails that way, it checks whether the message came back over your own live stream. If it did, the relay accepted it and only hid the reply, so VATHUR switches to "blind" sends (`no-cors`) and confirms each message through the stream instead of the HTTP reply. A message that merely got dropped by a bad network is never mistaken for this: it is retried.
+- **Images** need a custom upload header, which the browser can only send after a permission check that ntfy.sh denies to other websites. VATHUR says so immediately instead of retrying for minutes. To send images, point **Settings → relay server** at your own ntfy server (a default self-hosted ntfy allows it).
+- **Relay → Test connection** shows which of these cases you are in.
+
 ## Tests
 
 ```

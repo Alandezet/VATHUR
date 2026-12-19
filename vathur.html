@@ -353,7 +353,7 @@ async function start(vault, ctx) {
   else if (rooms.length) select(rooms[0]);
 }
 async function attach(r) {
-  const room = Object.assign(await makeRoom(r.secret), { name: r.name, secret: r.secret, msgs: [], seen: new Set(), imgs: new Map(), unread: 0, online: false, es: null });
+  const room = Object.assign(await makeRoom(r.secret), { name: r.name, secret: r.secret, msgs: [], seen: new Set(), imgs: new Map(), acks: new Set(), unread: 0, online: false, es: null });
   connect(room); return room;
 }
 function connect(room) {
@@ -365,10 +365,13 @@ function connect(room) {
     let o; try { o = JSON.parse(ev.data); } catch { return; }
     if (o.event !== 'message' || typeof o.message !== 'string') return;
     let m; try { m = await open(room, o.message); } catch { return; }   // drop anything that fails auth
+    room.acks.add(m.nonce);                      // lets a sender confirm its own message arrived, whatever the HTTP reply said
     if (room.seen.has(m.nonce)) return;
     room.seen.add(m.nonce);
-    (room.raws ||= []).push({ raw: o.message, user: m.user, text: m.text, ctl: !!m.x });   // for the Relay inspector
-    if (room.raws.length > 6) room.raws.shift();
+    if (!(m.x && m.x.k === 'ping')) {
+      (room.raws ||= []).push({ raw: o.message, user: m.user, text: m.text, ctl: !!m.x });   // for the Relay inspector
+      if (room.raws.length > 6) room.raws.shift();
+    }
     const pins = (V.vault.pins[room.topic] ||= {});
     if (!pins[m.user]) { pins[m.user] = m.fp; persist(); }
     m.warn = pins[m.user] !== m.fp;
@@ -447,14 +450,50 @@ async function withRetry(fn, { maxMs = 60000, onFail = null, fatal = e => e.fata
     }
   }
 }
+const isNetErr = e => /failed to fetch|networkerror|load failed/i.test((e && e.message) || '');
+async function waitAck(room, nonce, ms) {                   // did our message come back over the live stream?
+  const t0 = Date.now();
+  while (Date.now() - t0 < ms) { if (room.acks.has(nonce)) return true; await sleep(150); }
+  return room.acks.has(nonce);
+}
+// ntfy.sh refuses to let OTHER WEBSITES read the reply to a publish (CORS), so fetch() fails with "Failed to fetch"
+// even when the message may have been accepted. In that case we send "blind" (no-cors) and confirm through our
+// own live stream instead of trusting the HTTP reply.
+let blindMode = false;
 async function postOnce(room, body) {
-  const r = await fx(`${relayBase()}/${room.topic}`, { method: 'POST', body }, 20000);
-  if (!r.ok) throw httpErr('relay returned', r.status);
+  const url = `${relayBase()}/${room.topic}`, nonce = JSON.parse(body).n;
+  if (!blindMode) {
+    try {
+      const r = await fx(url, { method: 'POST', body }, 20000);
+      if (!r.ok) throw httpErr('relay returned', r.status);
+      return;
+    } catch (e) {
+      if (!isNetErr(e)) throw e;
+      // It arrived even though fetch() reported failure: that is exactly the "relay hides replies from other websites" signature.
+      // (A merely dropped request would NOT come back over the stream, so a flaky network is not mistaken for blocking.)
+      if (await waitAck(room, nonce, 4500)) { blindMode = true; return; }
+    }
+  }
+  await fx(url, { method: 'POST', body, mode: 'no-cors' }, 20000);           // rejects only if the network itself is down
+  if (await waitAck(room, nonce, 8000)) return;
+  throw new Error('the relay did not deliver it (weak connection, or it blocks posts from other websites)');
+}
+async function probeCors(room) {                            // 'open' | 'blocked' | 'down'
+  const raw = await seal(room, '', V.ident, Date.now(), { k: 'ping' }), nonce = JSON.parse(raw).n, url = `${relayBase()}/${room.topic}`;
+  try { await fx(url, { method: 'POST', body: raw }, 10000); return 'open'; }
+  catch (e) { if (!isNetErr(e)) return 'down'; }
+  return (await waitAck(room, nonce, 4500)) ? 'blocked' : 'down';      // arrived despite the error = blocked, else just a bad connection
 }
 const post = (room, body, maxMs = 120000, onFail = null) => withRetry(() => postOnce(room, body), { maxMs, onFail });
 async function putChunk(room, part, onFail) {
   return withRetry(async () => {
-    const r = await fx(`${relayBase()}/${room.topic}`, { method: 'PUT', headers: { 'X-Filename': 'v.bin' }, body: part }, 60000);
+    let r;
+    try { r = await fx(`${relayBase()}/${room.topic}`, { method: 'PUT', headers: { 'X-Filename': 'v.bin' }, body: part }, 60000); }
+    catch (e) {
+      if (isNetErr(e) && !blindMode && await probeCors(room) === 'blocked') blindMode = true;
+      if (blindMode) { const g = new Error('this relay does not allow other websites to upload files. ntfy.sh blocks that, so images need your own ntfy server (Settings → relay server)'); g.fatal = true; throw g; }
+      throw e;
+    }
     if (!r.ok) throw httpErr('upload refused', r.status);
     const a = (await r.json()).attachment;
     if (!a || typeof a.url !== 'string') { const e = new Error('the relay did not keep the file (too big, or attachments are off)'); e.fatal = true; throw e; }
@@ -728,20 +767,35 @@ function inviteDialog(room) {
 async function testRelay(room, out) {
   const base = relayBase(), lines = [];
   out.style.display = 'block'; out.textContent = 'Testing…';
-  const step = async (name, fn) => {
-    const t0 = performance.now();
-    try { lines.push(`✓ ${name}: ${await fn()} (${Math.round(performance.now() - t0)} ms)`); }
-    catch (e) {
-      const m = e && e.message || String(e);
-      lines.push(`✗ ${name}: ${m}` + (/failed to fetch|networkerror|load failed/i.test(m) ? ' — the browser could not connect (offline, blocked, or unstable network)' : m === 'timed out' ? ' — no answer in 10 s (weak connection)' : ''));
-    }
-    out.textContent = lines.join('\n');
-  };
-  await step('1. Reach the relay (GET /v1/health)', async () => { const r = await fx(base + '/v1/health', {}, 10000); return 'HTTP ' + r.status; });
-  await step('2. Send to your room (POST)', async () => {      // junk bytes: every client drops them, they are not valid messages
-    const r = await fx(`${base}/${room.topic}`, { method: 'POST', body: 'vathur-connection-test' }, 10000); return 'HTTP ' + r.status;
-  });
-  out.textContent += '\n\nIf 1 passes but 2 fails, something between you and the relay is blocking sends. If both fail only sometimes, your Wi-Fi is dropping; messages will keep retrying on their own.';
+  const show = () => { out.textContent = lines.join('\n'); };
+  const ms = t0 => Math.round(performance.now() - t0);
+  let t0 = performance.now(), corsOk = false, blindOk = false, reach = false, hidden = false;
+  try { const r = await fx(base + '/v1/health', {}, 10000); lines.push(`✓ 1. Reach the relay: HTTP ${r.status} (${ms(t0)} ms)`); reach = true; }
+  catch (e) { lines.push(`✗ 1. Reach the relay: ${e.message}` + (isNetErr(e) ? ' — the browser could not connect (offline, blocked, or unstable network)' : '')); }
+  show();
+  const raw = await seal(room, '', V.ident, Date.now(), { k: 'ping' }), nonce = JSON.parse(raw).n, url = `${base}/${room.topic}`;   // a ping every client silently drops
+  t0 = performance.now();
+  try { const r = await fx(url, { method: 'POST', body: raw }, 10000); corsOk = r.ok; lines.push(`${r.ok ? '✓' : '✗'} 2. Send, normal way: HTTP ${r.status} (${ms(t0)} ms)`); }
+  catch (e) {
+    hidden = isNetErr(e) && await waitAck(room, nonce, 4500);       // did it arrive anyway?
+    lines.push(`✗ 2. Send, normal way: ${e.message}` + (isNetErr(e) ? (hidden ? ' — the browser could not read the reply, but the message DID arrive' : ' — the browser could not connect, and the message did not arrive') : ''));
+  }
+  show();
+  const raw2 = await seal(room, '', V.ident, Date.now(), { k: 'ping' }), nonce2 = JSON.parse(raw2).n;
+  t0 = performance.now();
+  try {
+    await fx(url, { method: 'POST', body: raw2, mode: 'no-cors' }, 10000);
+    blindOk = await waitAck(room, nonce2, 8000);
+    lines.push(blindOk ? `✓ 3. Send blind, confirmed on your live stream: delivered (${ms(t0)} ms)` : '✗ 3. Send blind: not delivered within 8 s (live stream down, or the relay refuses posts from other websites)');
+  } catch (e) { lines.push(`✗ 3. Send blind: ${e.message}`); }
+  if (hidden) blindMode = true;
+  show();
+  const verdict = !reach ? 'Result: cannot reach the relay at all. Check your internet/VPN.'
+    : corsOk ? 'Result: all good. Sending and images should work.'
+    : hidden ? 'Result: this relay (ntfy.sh) hides publish replies from other websites, but still accepts the messages. VATHUR now sends blind and confirms over your live stream, so text works. Images cannot be uploaded this way: use your own ntfy server for images.'
+    : blindOk ? 'Result: one send was dropped but a retry got through. Your connection is unstable; VATHUR keeps retrying on its own.'
+    : 'Result: nothing got through. Either your live stream is down, or the relay refuses posts from other websites. Use your own ntfy server (Settings → relay server).';
+  out.textContent = lines.join('\n') + '\n\n' + verdict;
 }
 function relayDialog(room) {
   const server = V.vault.server.replace(/\/+$/, '');
@@ -806,7 +860,7 @@ function settings() {
           const s = server.value.trim();
           if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)/.test(s)) { toast('Server must be https'); return; }
           V.vault.name = name.value.trim() || V.vault.name; V.ident.name = V.vault.name;
-          const changed = s !== V.vault.server; V.vault.server = s; await persist();
+          const changed = s !== V.vault.server; V.vault.server = s; if (changed) blindMode = false; await persist();
           if (changed) { rooms.forEach(r => { r.es && r.es.close(); r.online = false; connect(r); }); }
           document.querySelector('.ov').remove(); toast('Saved');
         }

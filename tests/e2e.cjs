@@ -15,12 +15,17 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   const log = [];                       // [topicPath, eventJson]
   const files = new Map();              // id -> Buffer
   const evilHits = [];
-  const state = { tamper: false, putDelay: 2500, failPosts: 0, failPuts: 0 };
+  const state = { tamper: false, putDelay: 2500, failPosts: 0, failPuts: 0, blockCors: false };
   const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
 
   const relay = async route => {
     const req = route.request(); const url = new URL(req.url());
     if (url.hostname === 'evil.example') { evilHits.push(req.url()); return route.fulfill({ status: 200, body: 'x', headers: CORS }); }
+    if (state.blockCors && ['POST', 'PUT', 'OPTIONS'].includes(req.method())) {     // ntfy.sh style: accepts it, but sends no CORS headers
+      if (req.method() === 'POST') log.push([url.pathname, JSON.stringify({ event: 'message', message: req.postData() })]);
+      // an explicit, non-matching ACAO header stops Playwright from auto-adding a permissive one, so the browser really refuses the reply
+      return route.fulfill({ status: 200, body: '{}', headers: { 'access-control-allow-origin': 'https://some-other-site.example' } });
+    }
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
     if (req.method() === 'POST' && state.failPosts > 0) { state.failPosts--; return route.abort('failed'); }   // flaky network
     if (req.method() === 'PUT' && state.failPuts > 0) { state.failPuts--; return route.abort('failed'); }
@@ -51,7 +56,7 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   const newPage = async (ctx, name) => {
     const p = await ctx.newPage();
     p.on('pageerror', e => errs.push(name + ': ' + e.message));
-    p.on('console', m => m.type() === 'error' && !/Failed to load resource/.test(m.text()) && errs.push(name + ' console: ' + m.text()));
+    p.on('console', m => m.type() === 'error' && !/Failed to load resource|blocked by CORS policy/.test(m.text()) && errs.push(name + ' console: ' + m.text()));
     await p.goto(FILE); return p;
   };
   const signup = async (p, name, pw) => {
@@ -195,6 +200,24 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   ok(true, 'delivered automatically once the network came back');
   await E.waitForFunction(() => !document.querySelector('.m .h span.wn'), null, { timeout: 10000 });
   ok(await E.evaluate(() => Object.keys(V.vault.outbox || {}).length) === 0, 'outbox is emptied after delivery');
+
+  // ---- ntfy.sh style: other websites may not read publish replies ----
+  state.blockCors = true;
+  ok(await B.evaluate(() => blindMode) === false, 'client starts in normal mode');
+  await B.fill('#inp', 'sent despite cors block'); await B.press('#inp', 'Enter');
+  await A.waitForSelector('.m .x:has-text("sent despite cors block")', { timeout: 40000 });
+  ok(true, 'text is delivered even though the browser cannot read the relay reply (ntfy.sh behaviour)');
+  await B.waitForFunction(() => !document.querySelector('.m .h span.wn'), null, { timeout: 30000 });
+  ok(await B.evaluate(() => blindMode) === true, 'sender confirms delivery over its live stream and switches to blind-send mode');
+  await B.click('#top >> text=Relay'); await B.waitForSelector('.ov #testbtn'); await B.click('#testbtn');
+  await B.waitForFunction(() => /Result:/.test((document.querySelector('.ov .testout') || {}).textContent || ''), null, { timeout: 40000 });
+  const tr2 = await text(B, '.ov .testout');
+  ok(/✗ 2\. Send, normal way/.test(tr2) && /✓ 3\. Send blind/.test(tr2) && /hides publish replies/.test(tr2), 'Test connection explains the ntfy.sh situation');
+  await B.evaluate(() => document.querySelectorAll('.ov').forEach(o => o.remove()));
+  await A.setInputFiles('#file', png);
+  await A.waitForFunction(() => /does not allow other websites to upload files/.test((document.getElementById('toast') || {}).textContent || ''), null, { timeout: 90000 });
+  ok(true, 'image upload fails fast with an honest explanation instead of retrying for minutes');
+  state.blockCors = false;
 
   ok(!errs.length, 'no page errors' + (errs.length ? ': ' + JSON.stringify(errs) : ''));
   await B.screenshot({ path: path.join(os.tmpdir(), 'vathur-e2e-B.png') });
