@@ -459,23 +459,31 @@ async function waitAck(room, nonce, ms) {                   // did our message c
 // ntfy.sh refuses to let OTHER WEBSITES read the reply to a publish (CORS), so fetch() fails with "Failed to fetch"
 // even when the message may have been accepted. In that case we send "blind" (no-cors) and confirm through our
 // own live stream instead of trusting the HTTP reply.
-let blindMode = false;
+let blindMode = false, getMode = false;
+// Plain GET publishing (ntfy: /topic/publish?message=...). A blind GET carries no Origin header, which is what
+// cross-site blocks normally key on. Reply is unreadable (no-cors), so delivery is confirmed over the live stream.
+const getPublish = (room, body) => fx(`${relayBase()}/${room.topic}/publish?message=${encodeURIComponent(body)}`,
+  { mode: 'no-cors', referrerPolicy: 'no-referrer', credentials: 'omit', cache: 'no-store' }, 20000);
 async function postOnce(room, body) {
   const url = `${relayBase()}/${room.topic}`, nonce = JSON.parse(body).n;
-  if (!blindMode) {
-    try {
-      const r = await fx(url, { method: 'POST', body }, 20000);
-      if (!r.ok) throw httpErr('relay returned', r.status);
-      return;
-    } catch (e) {
-      if (!isNetErr(e)) throw e;
-      // It arrived even though fetch() reported failure: that is exactly the "relay hides replies from other websites" signature.
-      // (A merely dropped request would NOT come back over the stream, so a flaky network is not mistaken for blocking.)
-      if (await waitAck(room, nonce, 4500)) { blindMode = true; return; }
+  if (!getMode) {
+    if (!blindMode) {
+      try {
+        const r = await fx(url, { method: 'POST', body }, 20000);
+        if (!r.ok) throw httpErr('relay returned', r.status);
+        return;
+      } catch (e) {
+        if (!isNetErr(e)) throw e;
+        // It arrived even though fetch() reported failure: the "relay hides replies from other websites" signature.
+        // (A merely dropped request would NOT come back over the stream, so a flaky network is not mistaken for blocking.)
+        if (await waitAck(room, nonce, 4500)) { blindMode = true; return; }
+      }
     }
+    await fx(url, { method: 'POST', body, mode: 'no-cors' }, 20000);        // rejects only if the network itself is down
+    if (await waitAck(room, nonce, 8000)) return;
   }
-  await fx(url, { method: 'POST', body, mode: 'no-cors' }, 20000);           // rejects only if the network itself is down
-  if (await waitAck(room, nonce, 8000)) return;
+  await getPublish(room, body);                                              // last resort: publish by plain GET
+  if (await waitAck(room, nonce, 8000)) { getMode = true; blindMode = false; return; }
   throw new Error('the relay did not deliver it (weak connection, or it blocks posts from other websites)');
 }
 async function probeCors(room) {                            // 'open' | 'blocked' | 'down'
@@ -491,7 +499,7 @@ async function putChunk(room, part, onFail) {
     try { r = await fx(`${relayBase()}/${room.topic}`, { method: 'PUT', headers: { 'X-Filename': 'v.bin' }, body: part }, 60000); }
     catch (e) {
       if (isNetErr(e) && !blindMode && await probeCors(room) === 'blocked') blindMode = true;
-      if (blindMode) { const g = new Error('this relay does not allow other websites to upload files. ntfy.sh blocks that, so images need your own ntfy server (Settings → relay server)'); g.fatal = true; throw g; }
+      if (blindMode || getMode) { const g = new Error('this relay does not allow other websites to upload files. ntfy.sh blocks that, so images need your own ntfy server (Settings → relay server)'); g.fatal = true; throw g; }
       throw e;
     }
     if (!r.ok) throw httpErr('upload refused', r.status);
@@ -769,7 +777,7 @@ async function testRelay(room, out) {
   out.style.display = 'block'; out.textContent = 'Testing…';
   const show = () => { out.textContent = lines.join('\n'); };
   const ms = t0 => Math.round(performance.now() - t0);
-  let t0 = performance.now(), corsOk = false, blindOk = false, reach = false, hidden = false;
+  let t0 = performance.now(), corsOk = false, blindOk = false, getOk = false, reach = false, hidden = false;
   try { const r = await fx(base + '/v1/health', {}, 10000); lines.push(`✓ 1. Reach the relay: HTTP ${r.status} (${ms(t0)} ms)`); reach = true; }
   catch (e) { lines.push(`✗ 1. Reach the relay: ${e.message}` + (isNetErr(e) ? ' — the browser could not connect (offline, blocked, or unstable network)' : '')); }
   show();
@@ -790,9 +798,21 @@ async function testRelay(room, out) {
   } catch (e) { lines.push(`✗ 3. Send blind: ${e.message}`); }
   if (hidden) blindMode = true;
   show();
+  if (!corsOk && !hidden) {                                   // normal sending is not working: try publishing by plain GET
+    const raw3 = await seal(room, '', V.ident, Date.now(), { k: 'ping' }), nonce3 = JSON.parse(raw3).n;
+    t0 = performance.now();
+    try {
+      await getPublish(room, raw3);
+      getOk = await waitAck(room, nonce3, 8000);
+      lines.push(getOk ? `✓ 4. Send by plain GET, confirmed on your live stream: delivered (${ms(t0)} ms)` : '✗ 4. Send by plain GET: not delivered within 8 s');
+    } catch (e) { lines.push(`✗ 4. Send by plain GET: ${e.message}`); }
+    if (getOk) { getMode = true; blindMode = false; }
+    show();
+  }
   const verdict = !reach ? 'Result: cannot reach the relay at all. Check your internet/VPN.'
     : corsOk ? 'Result: all good. Sending and images should work.'
     : hidden ? 'Result: this relay (ntfy.sh) hides publish replies from other websites, but still accepts the messages. VATHUR now sends blind and confirms over your live stream, so text works. Images cannot be uploaded this way: use your own ntfy server for images.'
+    : getOk ? 'Result: this relay (ntfy.sh) refuses posts from other websites but accepts publishing by plain GET. VATHUR now sends text that way and confirms over your live stream, so text works. Images cannot be uploaded this way: use your own ntfy server for images.'
     : blindOk ? 'Result: one send was dropped but a retry got through. Your connection is unstable; VATHUR keeps retrying on its own.'
     : 'Result: nothing got through. Either your live stream is down, or the relay refuses posts from other websites. Use your own ntfy server (Settings → relay server).';
   out.textContent = lines.join('\n') + '\n\n' + verdict;
@@ -860,7 +880,7 @@ function settings() {
           const s = server.value.trim();
           if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)/.test(s)) { toast('Server must be https'); return; }
           V.vault.name = name.value.trim() || V.vault.name; V.ident.name = V.vault.name;
-          const changed = s !== V.vault.server; V.vault.server = s; if (changed) blindMode = false; await persist();
+          const changed = s !== V.vault.server; V.vault.server = s; if (changed) blindMode = getMode = false; await persist();
           if (changed) { rooms.forEach(r => { r.es && r.es.close(); r.online = false; connect(r); }); }
           document.querySelector('.ov').remove(); toast('Saved');
         }

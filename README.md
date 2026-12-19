@@ -34,10 +34,15 @@ Does **not** provide:
 
 The ntfy docs state: *"ntfy.sh blocks publishing from web pages on other websites, with or without an access token."* A page opened from a file, GitHub Pages or anywhere other than ntfy.sh itself can **read** a topic (the live stream works, the dot is green) but the browser refuses to read the reply to a **publish**, so `fetch()` fails with "Failed to fetch". The ntfy.sh web app itself is unaffected because it is the same site.
 
-What VATHUR does about it:
+What VATHUR does about it (it tries these in order and remembers which one works):
+1. normal `POST`;
+2. if the message arrived anyway but the reply was hidden, "blind" `POST` confirmed over your live stream;
+3. if the relay refuses cross-site POSTs outright, **publish by plain GET** (`/topic/publish?message=…`, documented by ntfy). A blind GET carries no `Origin` header, which is what cross-site blocks normally look at. Delivery is again confirmed over the live stream.
+
+Details:
 - **Text.** If a send fails that way, it checks whether the message came back over your own live stream. If it did, the relay accepted it and only hid the reply, so VATHUR switches to "blind" sends (`no-cors`) and confirms each message through the stream instead of the HTTP reply. A message that merely got dropped by a bad network is never mistaken for this: it is retried.
 - **Images** need a custom upload header, which the browser can only send after a permission check that ntfy.sh denies to other websites. VATHUR says so immediately instead of retrying for minutes. To send images, point **Settings → relay server** at your own ntfy server (a default self-hosted ntfy allows it).
-- **Relay → Test connection** shows which of these cases you are in.
+- **Relay → Test connection** shows which of these cases you are in (steps: reach relay, normal send, blind send, plain GET).
 
 ## Tests
 

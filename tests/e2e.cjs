@@ -15,12 +15,19 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   const log = [];                       // [topicPath, eventJson]
   const files = new Map();              // id -> Buffer
   const evilHits = [];
-  const state = { tamper: false, putDelay: 2500, failPosts: 0, failPuts: 0, blockCors: false };
+  const state = { tamper: false, putDelay: 2500, failPosts: 0, failPuts: 0, blockCors: false, refusePosts: false };
   const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
 
   const relay = async route => {
     const req = route.request(); const url = new URL(req.url());
     if (url.hostname === 'evil.example') { evilHits.push(req.url()); return route.fulfill({ status: 200, body: 'x', headers: CORS }); }
+    if (req.method() === 'GET' && url.pathname.endsWith('/publish') && url.searchParams.has('message')) {   // plain GET publishing
+      log.push([url.pathname.replace(/\/publish$/, ''), JSON.stringify({ event: 'message', message: url.searchParams.get('message') })]);
+      return route.fulfill({ status: 200, body: '{}' });
+    }
+    if (state.refusePosts && ['POST', 'PUT', 'OPTIONS'].includes(req.method())) {                         // strict: dropped, not stored
+      return route.fulfill({ status: 403, body: 'blocked', headers: { 'access-control-allow-origin': 'https://some-other-site.example' } });
+    }
     if (state.blockCors && ['POST', 'PUT', 'OPTIONS'].includes(req.method())) {     // ntfy.sh style: accepts it, but sends no CORS headers
       if (req.method() === 'POST') log.push([url.pathname, JSON.stringify({ event: 'message', message: req.postData() })]);
       // an explicit, non-matching ACAO header stops Playwright from auto-adding a permissive one, so the browser really refuses the reply
@@ -218,6 +225,27 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   await A.waitForFunction(() => /does not allow other websites to upload files/.test((document.getElementById('toast') || {}).textContent || ''), null, { timeout: 90000 });
   ok(true, 'image upload fails fast with an honest explanation instead of retrying for minutes');
   state.blockCors = false;
+
+  // ---- strict relay: cross-site POST/PUT are refused outright, only plain GET publishing is accepted ----
+  state.refusePosts = true;
+  const F = await newPage(await newCtx(), 'F'); await signup(F, 'drifter', 'sixth long passphrase'); await join(F, code);
+  await F.fill('#inp', 'only GET works here'); await F.press('#inp', 'Enter');
+  await A.waitForSelector('.m .x:has-text("only GET works here")', { timeout: 60000 });
+  ok(true, 'text is delivered by plain GET publishing when the relay refuses cross-site POSTs');
+  await F.waitForFunction(() => !document.querySelector('.m .h span.wn'), null, { timeout: 40000 });
+  ok(await F.evaluate(() => getMode) === true && await F.evaluate(() => blindMode) === false, 'client remembers it must publish by GET');
+  const tg = Date.now(); await F.fill('#inp', 'second one'); await F.press('#inp', 'Enter');
+  await A.waitForSelector('.m .x:has-text("second one")', { timeout: 30000 });
+  ok(Date.now() - tg < 20000, 'later messages go straight to GET (' + (Date.now() - tg) + ' ms)');
+  await F.click('#top >> text=Relay'); await F.waitForSelector('.ov #testbtn'); await F.click('#testbtn');
+  await F.waitForFunction(() => /Result:/.test((document.querySelector('.ov .testout') || {}).textContent || ''), null, { timeout: 60000 });
+  const tr3 = await text(F, '.ov .testout');
+  ok(/✗ 2\./.test(tr3) && /✗ 3\./.test(tr3) && /✓ 4\. Send by plain GET/.test(tr3) && /plain GET/.test(tr3.split('Result:')[1]), 'Test connection reports that plain GET works');
+  await F.evaluate(() => document.querySelectorAll('.ov').forEach(o => o.remove()));
+  await F.setInputFiles('#file', png);
+  await F.waitForFunction(() => /does not allow other websites to upload files/.test((document.getElementById('toast') || {}).textContent || ''), null, { timeout: 90000 });
+  ok(true, 'images explain the limitation instead of hanging');
+  state.refusePosts = false;
 
   ok(!errs.length, 'no page errors' + (errs.length ? ': ' + JSON.stringify(errs) : ''));
   await B.screenshot({ path: path.join(os.tmpdir(), 'vathur-e2e-B.png') });
