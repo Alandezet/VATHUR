@@ -48,7 +48,7 @@ label{display:block;color:var(--dim);font-size:13px;margin:12px 0 4px}
 .ov .card{max-height:92vh;overflow:auto}
 a.btn{display:inline-block;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--txt);text-decoration:none}
 a.btn:hover{border-color:var(--acc)}
-.raw{font-family:ui-monospace,Menlo,monospace;font-size:11px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:130px;overflow:auto;word-break:break-all;margin-top:6px;user-select:all}
+.raw,.testout{font-family:ui-monospace,Menlo,monospace;font-size:11px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:130px;overflow:auto;word-break:break-all;margin-top:6px;user-select:all}
 .chk{font-size:13px;margin-top:4px}
 .ov{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;padding:16px;z-index:5}
 .fp{font-family:ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;word-break:break-all;user-select:all}
@@ -185,6 +185,7 @@ async function open(room, raw, now = Date.now()) {
 
 // ---- images: encrypted with a fresh per-file key; the key travels inside a normal signed chat message ----
 const MAX_IMG_BYTES = 2 * 1024 * 1024;   // after on-device compression
+const CHUNK = 128 * 1024, MAX_CHUNKS = 20;
 const ID_RE = /^[A-Za-z0-9_-]{12}$/;
 const aadFile = (topic, id) => enc.encode(`vathur1|file|${topic}|${id}`);
 async function sealFile(room, bytes, id) {
@@ -215,9 +216,17 @@ function parseImgCtl(x) {
   if (x.k === 'imgx') return { k: 'imgx', id: x.id };
   if (!Number.isInteger(x.sz) || x.sz < 1 || x.sz > MAX_IMG_BYTES) return null;
   if (x.k === 'img0') return { k: 'img0', id: x.id, sz: x.sz };
-  if (typeof x.url !== 'string' || x.url.length > 300 || typeof x.key !== 'string' ||
-      !/^[A-Za-z0-9_-]{43}$/.test(x.key) || !Number.isFinite(x.exp)) return null;
-  return { k: 'img', id: x.id, sz: x.sz, url: x.url, key: x.key, exp: x.exp };
+  const urls = Array.isArray(x.urls) ? x.urls : (typeof x.url === 'string' ? [x.url] : null);   // old single-url form still accepted
+  if (!urls || urls.length < 1 || urls.length > MAX_CHUNKS || urls.some(u => typeof u !== 'string' || u.length > 300)) return null;
+  if (typeof x.key !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(x.key) || !Number.isFinite(x.exp)) return null;
+  return { k: 'img', id: x.id, sz: x.sz, urls, key: x.key, exp: x.exp };
+}
+// the encrypted file is uploaded in small parts so a flaky connection only has to redo one part
+const splitBlob = (blob, n = CHUNK) => { const out = []; for (let i = 0; i < blob.length; i += n) out.push(blob.slice(i, i + n)); return out; };
+function joinChunks(parts) {
+  const o = new Uint8Array(parts.reduce((a, p) => a + p.length, 0)); let i = 0;
+  for (const p of parts) { o.set(p, i); i += p.length; }
+  return o;
 }
 function fileUrlOk(url, server) {
   const base = server.replace(/\/+$/, '') + '/file/';
@@ -334,7 +343,11 @@ async function start(vault, ctx) {
   rooms = [];
   for (const r of vault.rooms) rooms.push(await attach(r));
   renderApp();
-  if (!start.t) start.t = setInterval(tick, 5000);
+  if (!start.t) {
+    start.t = setInterval(tick, 5000);
+    window.addEventListener('online', () => rooms.forEach(r => r.msgs.forEach(m => { if (m.state === 'failed') deliver(r, m); })));
+  }
+  resumeOutbox();
   const j = location.hash.match(/join=([A-Za-z0-9_-]{43})/);
   if (j) { history.replaceState(null, '', location.pathname + location.search); joinDialog(j[1]); }
   else if (rooms.length) select(rooms[0]);
@@ -406,14 +419,53 @@ function paintMsgs() {
   box.replaceChildren(...cur.msgs.map(renderMsg));
   if (stick) box.scrollTop = box.scrollHeight;
 }
-async function post(room, body) {
-  const r = await fetch(`${V.vault.server.replace(/\/+$/, '')}/${room.topic}`, { method: 'POST', body });
-  if (!r.ok) throw new Error('relay returned ' + r.status);
+// ---------- reliable network helpers (for unstable connections) ----------
+const relayBase = () => V.vault.server.replace(/\/+$/, '');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function fx(url, opts = {}, ms = 20000) {            // fetch that gives up instead of hanging forever
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ac.signal }); }
+  catch (e) { throw (e && e.name === 'AbortError') ? new Error('timed out') : e; }
+  finally { clearTimeout(t); }
+}
+const httpErr = (what, status) => {
+  const e = new Error(what + ' (' + status + ')');
+  e.fatal = status >= 400 && status < 500 && status !== 408 && status !== 429;   // retrying a 403/413 is pointless
+  return e;
+};
+// retry with growing delays until it works, the error is permanent, or maxMs runs out
+async function withRetry(fn, { maxMs = 60000, onFail = null, fatal = e => e.fatal } = {}) {
+  const t0 = Date.now(); let wait = 1000, n = 0;
+  for (; ;) {
+    try { return await fn(n); }
+    catch (e) {
+      n++;
+      if (fatal(e) || Date.now() - t0 + wait > maxMs) throw e;
+      onFail && onFail(e, n, wait);
+      await sleep(wait + Math.random() * 400);
+      wait = Math.min(wait * 2, 15000);
+    }
+  }
+}
+async function postOnce(room, body) {
+  const r = await fx(`${relayBase()}/${room.topic}`, { method: 'POST', body }, 20000);
+  if (!r.ok) throw httpErr('relay returned', r.status);
+}
+const post = (room, body, maxMs = 120000, onFail = null) => withRetry(() => postOnce(room, body), { maxMs, onFail });
+async function putChunk(room, part, onFail) {
+  return withRetry(async () => {
+    const r = await fx(`${relayBase()}/${room.topic}`, { method: 'PUT', headers: { 'X-Filename': 'v.bin' }, body: part }, 60000);
+    if (!r.ok) throw httpErr('upload refused', r.status);
+    const a = (await r.json()).attachment;
+    if (!a || typeof a.url !== 'string') { const e = new Error('the relay did not keep the file (too big, or attachments are off)'); e.fatal = true; throw e; }
+    return a;
+  }, { maxMs: 180000, onFail });
 }
 function touch(room) { if (cur === room) paintMsgs(); else { room.unread++; paintRooms(); } }
+const repaint = room => { if (cur === room) paintMsgs(); };
 
 // ---------- images ----------
-const PENDING_BASE = 60000, PENDING_PER_MB = 60000;      // how long we wait for a sender's upload
+const PENDING_BASE = 120000, PENDING_PER_MB = 90000;     // how long we wait for a sender's upload (flaky links are slow)
 const localBlobs = new Map();                            // id -> bytes we sent ourselves (skip re-download)
 const EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
 function fmtSize(n) { return n < 1048576 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
@@ -435,7 +487,7 @@ function handleImg(room, m, x) {
   if (x.k === 'img0') { if (e.state === 'pending') e.sz = x.sz; }
   else if (x.k === 'imgx') { if (e.state === 'pending' || e.state === 'loading') { e.state = 'failed'; e.reason = 'the sender cancelled it or the upload failed'; } }
   else if (x.k === 'img' && (e.state === 'pending' || e.state === 'failed')) {
-    Object.assign(e, { url: x.url, ikey: x.key, sz: x.sz, exp: Math.min(x.exp, m.ts + 3.5 * 3600000), state: 'loading', reason: '' });
+    Object.assign(e, { urls: x.urls, up: '', ikey: x.key, sz: x.sz, exp: Math.min(x.exp, m.ts + 3.5 * 3600000), state: 'loading', reason: '' });
     loadImg(room, e);
   }
   touch(room);
@@ -445,22 +497,33 @@ async function loadImg(room, e) {
     if (Date.now() > e.exp && !(e.fp === V.myFp && localBlobs.has(e.id))) { e.state = 'expired'; return; }
     let bytes = e.fp === V.myFp ? localBlobs.get(e.id) : null;
     if (!bytes) {
-      if (!fileUrlOk(e.url, V.vault.server)) throw new Error('image is not on your relay');
-      const r = await fetch(e.url, { redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' });
-      if (r.status === 404 || r.status === 410) { e.state = 'expired'; return; }
-      if (!r.ok) throw new Error('relay returned ' + r.status);
-      const len = +r.headers.get('content-length') || 0;
-      if (len > e.sz + 28) throw new Error('size mismatch');
-      bytes = await openFile(room, new Uint8Array(await r.arrayBuffer()), e.ikey, e.id, e.sz);
+      const parts = []; let total = 0;
+      for (let i = 0; i < e.urls.length; i++) {
+        const u = e.urls[i];
+        if (!fileUrlOk(u, V.vault.server)) throw new Error('image is not on your relay');
+        if (e.urls.length > 1) { e.up = `part ${i + 1} of ${e.urls.length}`; e.node = null; repaint(room); }
+        const p = await withRetry(async () => {                  // each part retries on its own
+          const r = await fx(u, { redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' }, 60000);
+          if (r.status === 404 || r.status === 410) { const g = new Error('gone'); g.gone = true; g.fatal = true; throw g; }
+          if (!r.ok) throw httpErr('relay returned', r.status);
+          if ((+r.headers.get('content-length') || 0) > e.sz + 28) { const g = new Error('size mismatch'); g.fatal = true; throw g; }
+          return new Uint8Array(await r.arrayBuffer());
+        }, { maxMs: 90000 });
+        total += p.length;
+        if (total > e.sz + 28) throw new Error('size mismatch');
+        parts.push(p);
+      }
+      bytes = await openFile(room, joinChunks(parts), e.ikey, e.id, e.sz);
     }
     const mime = sniffImage(bytes);
     if (!mime) throw new Error('not a supported image');
     e.bytes = bytes; e.mime = mime; e.objUrl = URL.createObjectURL(new Blob([bytes], { type: mime })); e.state = 'ready';
   } catch (err) {
+    if (err && err.gone) { e.state = 'expired'; return; }
     const why = { 'size mismatch': 'the file did not match what the sender announced', 'image is not on your relay': 'it points outside your relay, so it was blocked', 'not a supported image': 'it is not a supported image type' };
     e.state = 'failed'; e.reason = why[err && err.message] || 'it could not be verified or decrypted';
   }
-  finally { e.node = null; touch(room); }
+  finally { e.up = ''; e.node = null; touch(room); }
 }
 function saveImg(e) {
   const a = h('a', { href: e.objUrl, download: `vathur-${e.id}.${EXT[e.mime] || 'img'}` });
@@ -472,8 +535,10 @@ function bigImg(e) {
 }
 function imgBody(e) {
   const kb = e.sz ? ' (' + fmtSize(e.sz) + ')' : '';
-  if (e.state === 'pending') return [h('div', { class: 'note' }, `⏳ ${e.user} is sending an image${kb}. Larger images take a moment, please wait…`), h('div', { class: 'bar' }, h('i'))];
-  if (e.state === 'loading') return [h('div', { class: 'note' }, `Downloading and decrypting image${kb}…`), h('div', { class: 'bar' }, h('i'))];
+  if (e.state === 'pending') return [h('div', { class: 'note' }, e.fp === V.myFp && e.up
+    ? `⏳ Uploading your image${kb}: ${e.up}…`
+    : `⏳ ${e.user} is sending an image${kb}. Larger images take a moment, please wait…`), h('div', { class: 'bar' }, h('i'))];
+  if (e.state === 'loading') return [h('div', { class: 'note' }, `Downloading and decrypting image${kb}${e.up ? ': ' + e.up : ''}…`), h('div', { class: 'bar' }, h('i'))];
   if (e.state === 'expired') return [h('div', { class: 'note bad' }, 'This image has expired. Images are deleted from the relay after 3 hours at most.')];
   if (e.state === 'failed') return [h('div', { class: 'note bad' }, 'Image not available: ' + (e.reason || 'unknown error') + '.')];
   const gone = Date.now() > e.exp;
@@ -486,7 +551,7 @@ function imgBody(e) {
 }
 function renderMsg(m) {
   const me = m.fp === V.myFp, ver = !!V.vault.verified[m.fp];
-  const sig = m.kind === 'img' ? [m.state, m.warn, me, ver, Date.now() > (m.exp || 0)].join() : '';
+  const sig = m.kind === 'img' ? [m.state, m.warn, me, ver, m.up || '', Date.now() > (m.exp || 0)].join() : '';
   if (m.kind === 'img' && m.node && m.sig === sig) return m.node;
   const node = h('div', { class: 'm' + (me ? ' me' : '') },
     h('div', { class: 'h' },
@@ -494,7 +559,9 @@ function renderMsg(m) {
       h('span', {}, m.fp.slice(0, 9)),
       ...(me ? [] : [ver ? h('span', { class: 'ok' }, '✓ verified') : h('span', {}, 'unverified')]),
       ...(m.warn ? [h('span', { class: 'wn' }, '⚠ callsign seen with a different key')] : []),
-      h('span', {}, new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))),
+      h('span', {}, new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })),
+      ...(m.kind !== 'img' && m.state === 'sending' ? [h('span', { class: 'wn' }, m.tries ? `⏳ weak connection, retrying (${m.tries})…` : '⏳ sending…')] : []),
+      ...(m.kind !== 'img' && m.state === 'failed' ? [h('span', { class: 'wn' }, '⚠ not sent'), h('button', { class: 'link', onclick: () => cur && deliver(cur, m) }, 'Retry')] : [])),
     ...(m.kind === 'img' ? imgBody(m) : [h('div', { class: 'x' }, m.text)]));
   if (m.kind === 'img') { m.node = node; m.sig = sig; }
   return node;
@@ -502,7 +569,7 @@ function renderMsg(m) {
 function tick() {
   const now = Date.now(); let changed = false;
   for (const r of rooms) for (const e of r.imgs.values()) {
-    if (e.state === 'pending' && now - e.t0 > PENDING_BASE + (e.sz / 1048576) * PENDING_PER_MB) {
+    if (e.state === 'pending' && !(sendingImg && e.fp === V.myFp) && now - e.t0 > PENDING_BASE + (e.sz / 1048576) * PENDING_PER_MB) {
       e.state = 'failed'; e.reason = 'the sender never finished sending it'; e.node = null; changed = true;
     }
     if (e.state === 'ready' && now > e.exp && e.sig && !e.sig.endsWith('true')) { e.node = null; changed = true; }
@@ -547,29 +614,72 @@ async function sendImage(file) {
     const bytes = await prepImage(file);
     id = b64u(crypto.getRandomValues(new Uint8Array(9)));
     localBlobs.set(id, bytes);
-    await post(room, await sealX({ k: 'img0', id, sz: bytes.length }));       // tell everyone an image is coming
+    const me = { fp: V.myFp, user: V.ident.name, ts: Date.now(), warn: false };
+    handleImg(room, me, { k: 'img0', id, sz: bytes.length });                 // show it on our own screen right away
+    const ent = room.imgs.get(V.myFp + ':' + id);
+    const status = s => { ent.up = s; ent.node = null; repaint(room); };
+    status('telling the room…');
+    await post(room, await sealX({ k: 'img0', id, sz: bytes.length }), 120000, () => status('waiting for a connection…'));
     const { blob, key } = await sealFile(room, bytes, id);
-    const r = await fetch(`${V.vault.server.replace(/\/+$/, '')}/${room.topic}`, { method: 'PUT', headers: { 'X-Filename': 'v.bin' }, body: blob });
-    if (!r.ok) throw new Error('upload refused (' + r.status + ')');
-    const a = (await r.json()).attachment;
-    if (!a || typeof a.url !== 'string') throw new Error('the relay did not keep the file (too big, or attachments are off)');
-    const exp = a.expires ? a.expires * 1000 : Date.now() + 3 * 3600000;
-    await post(room, await sealX({ k: 'img', id, sz: bytes.length, url: a.url, key, exp }));
+    const parts = splitBlob(blob), urls = []; let exp = Infinity;
+    for (let i = 0; i < parts.length; i++) {                                  // one small part at a time, each with its own retries
+      const label = `part ${i + 1} of ${parts.length}`;
+      status(label);
+      const a = await putChunk(room, parts[i], () => status(label + ' (weak connection, retrying)'));
+      urls.push(a.url); exp = Math.min(exp, a.expires ? a.expires * 1000 : Date.now() + 3 * 3600000);
+    }
+    status('finishing…');
+    const done = { k: 'img', id, sz: bytes.length, urls, key, exp };
+    await post(room, await sealX(done), 120000, () => status('waiting for a connection…'));
+    handleImg(room, me, done);
     toast('Image sent. It stays on the relay for up to 3 hours.');
   } catch (e) {
-    if (id) { try { await post(room, await sealX({ k: 'imgx', id })); } catch { } }
+    if (id) {
+      handleImg(room, { fp: V.myFp, user: V.ident.name, ts: Date.now(), warn: false }, { k: 'imgx', id });
+      try { await post(room, await sealX({ k: 'imgx', id }), 30000); } catch { }
+    }
     toast('Image failed: ' + (e.message || e));
   } finally { sendingImg = false; const b = $('att'); if (b) b.disabled = false; }
 }
 
+// ---------- text delivery: show it at once, keep retrying in the background ----------
+const outboxAdd = (room, m) => { (V.vault.outbox ||= {})[m.nonce] = { topic: room.topic, raw: m.raw, text: m.text, ts: m.ts }; persist(); };
+const outboxDel = m => { if (V.vault.outbox && V.vault.outbox[m.nonce]) { delete V.vault.outbox[m.nonce]; persist(); } };
+async function deliver(room, m) {
+  if (m.busy) return;
+  m.busy = true; m.state = 'sending'; m.tries = 0; repaint(room);
+  try {
+    await post(room, m.raw, 10 * 60000, (e, n) => { m.tries = n; repaint(room); });
+    m.state = 'sent'; outboxDel(m);
+  } catch (e) { m.state = 'failed'; m.err = e.message || String(e); }
+  m.busy = false; repaint(room);
+}
+function queueMsg(room, raw, text, ts) {
+  const m = { text, user: V.ident.name, ts, fp: V.myFp, nonce: JSON.parse(raw).n, raw, state: 'sending' };
+  room.seen.add(m.nonce);                                   // the relay's echo of it must not show twice
+  room.msgs.push(m); room.msgs.sort((a, b) => a.ts - b.ts);
+  return m;
+}
 async function send(ev) {
   ev.preventDefault();
   const inp = $('inp'), text = inp.value.trim();
   if (!cur || !text) return;
-  try {
-    await post(cur, await seal(cur, text, V.ident));
-    inp.value = '';
-  } catch (e) { toast('Send failed: ' + (e.message || e)); }
+  const room = cur;
+  let raw; const ts = Date.now();
+  try { raw = await seal(room, text, V.ident, ts); }
+  catch (e) { toast('Could not send: ' + (e.message || e)); return; }
+  inp.value = '';
+  const m = queueMsg(room, raw, text, ts);
+  outboxAdd(room, m);
+  deliver(room, m);
+}
+function resumeOutbox() {                                    // messages that were never delivered before a reload/close
+  const ob = V.vault.outbox || {};
+  for (const [nonce, o] of Object.entries(ob)) {
+    const room = rooms.find(r => r.topic === o.topic);
+    if (!room || Date.now() - o.ts > 12 * 3600000) { delete ob[nonce]; continue; }
+    deliver(room, queueMsg(room, o.raw, o.text, o.ts));
+  }
 }
 
 // ---------- dialogs ----------
@@ -615,8 +725,27 @@ function inviteDialog(room) {
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => copy(code) }, 'Copy code'),
       ...(web ? [h('button', { onclick: () => copy(web) }, 'Copy link')] : [])));
 }
+async function testRelay(room, out) {
+  const base = relayBase(), lines = [];
+  out.style.display = 'block'; out.textContent = 'Testing…';
+  const step = async (name, fn) => {
+    const t0 = performance.now();
+    try { lines.push(`✓ ${name}: ${await fn()} (${Math.round(performance.now() - t0)} ms)`); }
+    catch (e) {
+      const m = e && e.message || String(e);
+      lines.push(`✗ ${name}: ${m}` + (/failed to fetch|networkerror|load failed/i.test(m) ? ' — the browser could not connect (offline, blocked, or unstable network)' : m === 'timed out' ? ' — no answer in 10 s (weak connection)' : ''));
+    }
+    out.textContent = lines.join('\n');
+  };
+  await step('1. Reach the relay (GET /v1/health)', async () => { const r = await fx(base + '/v1/health', {}, 10000); return 'HTTP ' + r.status; });
+  await step('2. Send to your room (POST)', async () => {      // junk bytes: every client drops them, they are not valid messages
+    const r = await fx(`${base}/${room.topic}`, { method: 'POST', body: 'vathur-connection-test' }, 10000); return 'HTTP ' + r.status;
+  });
+  out.textContent += '\n\nIf 1 passes but 2 fails, something between you and the relay is blocking sends. If both fail only sometimes, your Wi-Fi is dropping; messages will keep retrying on their own.';
+}
 function relayDialog(room) {
   const server = V.vault.server.replace(/\/+$/, '');
+  const out = h('div', { class: 'testout', style: 'display:none;white-space:pre-wrap;user-select:text' });
   const url = `${server}/${room.topic}`;
   const curl = `curl -s "${url}/json?poll=1&since=all"`;
   const rows = (room.raws || []).slice().reverse();
@@ -641,7 +770,9 @@ function relayDialog(room) {
     h('div', { class: 'row' },
       h('button', { class: 'primary', onclick: () => copy(room.topic) }, 'Copy topic'),
       h('a', { class: 'btn', href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Open in ntfy'),
-      h('button', { onclick: () => copy(curl) }, 'Copy curl')),
+      h('button', { onclick: () => copy(curl) }, 'Copy curl'),
+      h('button', { id: 'testbtn', onclick: () => testRelay(room, out) }, 'Test connection')),
+    out,
     h('label', {}, 'What the relay is holding (latest ' + (rows.length || 0) + ' messages)'),
     ...(rows.length ? checks : [h('div', { class: 'sub' }, 'Nothing received yet. Send a message, then reopen this.')]),
     ...(sample ? [h('div', { class: 'sub', style: 'margin-top:10px' }, 'Newest raw envelope, exactly as ntfy stores it:'), h('div', { class: 'raw' }, sample)] : []),

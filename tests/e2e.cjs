@@ -15,13 +15,15 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   const log = [];                       // [topicPath, eventJson]
   const files = new Map();              // id -> Buffer
   const evilHits = [];
-  const state = { tamper: false, putDelay: 5000 };
+  const state = { tamper: false, putDelay: 2500, failPosts: 0, failPuts: 0 };
   const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': '*' };
 
   const relay = async route => {
     const req = route.request(); const url = new URL(req.url());
     if (url.hostname === 'evil.example') { evilHits.push(req.url()); return route.fulfill({ status: 200, body: 'x', headers: CORS }); }
     if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: CORS });
+    if (req.method() === 'POST' && state.failPosts > 0) { state.failPosts--; return route.abort('failed'); }   // flaky network
+    if (req.method() === 'PUT' && state.failPuts > 0) { state.failPuts--; return route.abort('failed'); }
     if (url.pathname.startsWith('/file/')) {
       let buf = files.get(url.pathname.slice(6).split('.')[0]);
       if (!buf) return route.fulfill({ status: 404, body: 'gone', headers: CORS });
@@ -100,23 +102,29 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   ok(saved[0] === 0xFF && saved[1] === 0xD8 && saved[2] === 0xFF, 'downloaded file is a real JPEG');
   ok(saved.length < 2 * 1024 * 1024 && saved.length > 5000, 'image was compressed (' + Math.round(saved.length / 1024) + ' KB from ' + Math.round(fs.statSync(png).size / 1024) + ' KB PNG)');
   ok(/\.jpg$/.test(dl.suggestedFilename()), 'download has a sensible filename: ' + dl.suggestedFilename());
-  const stored = [...files.values()][0];
-  ok(!(stored[12] === 0xFF && stored[13] === 0xD8) && stored.length === saved.length + 28, 'relay only ever held ciphertext');
+  ok(files.size >= 2, 'image was uploaded in several small parts (' + files.size + ')');
+  const stored = Buffer.concat([...files.values()]);
+  ok(!(stored[12] === 0xFF && stored[13] === 0xD8) && stored.length === saved.length + 28, 'relay only ever held ciphertext (all parts together = image + 28 bytes)');
   ok(!log.some(l => /ghost|FFD8|JFIF/.test(l[1])), 'relay log leaks no username or image markers');
   await A.waitForSelector('.m img.pic', { timeout: 30000 });
   ok(await A.locator('.m .warnbox').count() === 1, 'sender also sees the warning');
 
   // ---- Relay inspector ----
   await B.click('#top >> text=Relay');
-  await B.waitForSelector('.ov .raw');
+  await B.waitForSelector('.ov .fp + .sub');
   const dlg = await text(B, '.ov .card');
+  const rawBox = B.locator('.ov .raw');
   const realTopic = log[0][0].slice(1);
   ok(/^vathur-[0-9a-f]{32}$/.test(realTopic) && dlg.includes(realTopic), 'Relay dialog shows the exact topic the relay is using');
   ok((await B.locator('.ov .chk.ok').count()) >= 2 && (await B.locator('.ov .chk.wn').count()) === 0, 'live check: relay envelopes contain no username or text');
-  ok(/"v":1/.test(await text(B, '.ov .raw')) && !/wraith|ghost|secret hello/.test(await text(B, '.ov .raw')), 'raw envelope shown is opaque (no names or text)');
+  ok(/"v":1/.test(await rawBox.first().textContent()) && !/wraith|ghost|secret hello/.test(await rawBox.first().textContent()), 'raw envelope shown is opaque (no names or text)');
   ok((await B.locator('.ov a.btn').getAttribute('href')) === 'https://ntfy.sh/' + realTopic, '"Open in ntfy" links to the room topic');
   ok(/can still see: your IP/.test(dlg), 'dialog is upfront about metadata the relay still sees');
   ok(!dlg.includes(code.replace('VATHUR1:', '')), 'room secret is never displayed in the Relay dialog');
+  await B.click('#testbtn');
+  await B.waitForFunction(() => /2\. Send/.test((document.querySelector('.ov .testout') || {}).textContent || ''), null, { timeout: 20000 });
+  const tr = await text(B, '.ov .testout');
+  ok(/✓ 1\. Reach/.test(tr) && /✓ 2\. Send/.test(tr), 'Test connection reports relay reachable and sending works');
   await B.screenshot({ path: path.join(os.tmpdir(), 'vathur-e2e-relay.png') });
   await B.evaluate(() => document.querySelectorAll('.ov').forEach(o => o.remove()));
 
@@ -140,6 +148,24 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   const nMsgs = await B.locator('.m').count();
   ok(nMsgs === 5, 'invalid control messages are dropped silently (1 text + 4 image entries, got ' + nMsgs + ')');
 
+  // ---- flaky network: dropped requests are retried by themselves ----
+  state.putDelay = 200; state.failPosts = 2;
+  await B.fill('#inp', 'flaky hello'); await B.press('#inp', 'Enter');
+  await B.waitForSelector('.m .h span:has-text("weak connection, retrying")', { timeout: 10000 });
+  ok(true, 'sender sees "weak connection, retrying" while sends are being dropped');
+  await A.waitForSelector('.m .x:has-text("flaky hello")', { timeout: 30000 });
+  ok(true, 'text message still arrives after the dropped attempts');
+  await B.waitForFunction(() => !document.querySelector('.m .h span.wn'), null, { timeout: 10000 }).catch(async e => { console.log('STUCK BADGES:', JSON.stringify(await B.evaluate(() => cur.msgs.filter(m => m.state === 'failed').map(m => m.text + ' => ' + m.err + ' tries=' + m.tries))), 'posts left', state.failPosts); throw e; });
+  await B.waitForTimeout(3000);
+  ok(await A.locator('.m .x:has-text("flaky hello")').count() === 1 && await B.locator('.m .x:has-text("flaky hello")').count() === 1, 'no duplicates after retries');
+  state.failPuts = 2; state.failPosts = 1;
+  await A.setInputFiles('#file', png);
+  await A.waitForSelector('.m .note:has-text("retrying")', { timeout: 20000 });
+  ok(true, 'sender sees which part is retrying during a weak connection');
+  await B.waitForFunction(() => document.querySelectorAll('.m img.pic').length >= 2, null, { timeout: 90000 });
+  ok(files.size >= 4, 'second image arrived although uploads were dropped (' + files.size + ' parts held, each retried individually)');
+  await A.waitForFunction(() => document.querySelectorAll('.m img.pic').length >= 2, null, { timeout: 30000 });
+
   // ---- tampered file ----
   state.tamper = true;
   const C = await newPage(await newCtx(), 'C'); await signup(C, 'cipher', 'yet another passphrase'); await join(C, code);
@@ -153,6 +179,22 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   const D = await newPage(await newCtx(), 'D'); await signup(D, 'echo', 'a fourth long passphrase'); await join(D, code);
   await D.waitForSelector('.m .note.bad:has-text("expired")', { timeout: 20000 });
   ok(true, 'relay 404 (deleted after 3h) shows "expired"');
+
+  // ---- offline + reload: the unsent message is kept (encrypted in the vault) and delivered later ----
+  const E = await newPage(await newCtx(), 'E'); await signup(E, 'nomad', 'fifth long passphrase'); await join(E, code);
+  state.failPosts = 100000;
+  await E.fill('#inp', 'typed while offline'); await E.press('#inp', 'Enter');
+  await E.waitForSelector('.m .h span:has-text("retrying")', { timeout: 10000 });
+  await E.reload();
+  await E.fill('input[type=password]', 'fifth long passphrase'); await E.click('text=Unlock'); await E.waitForSelector('#app');
+  await E.waitForSelector('.m .x:has-text("typed while offline")', { timeout: 15000 });
+  ok(await E.locator('.m .h span:has-text("sending"), .m .h span:has-text("retrying")').count() >= 1, 'unsent message survives a reload and is shown as still sending');
+  ok(!(await A.locator('.m .x:has-text("typed while offline")').count()), 'it had not reached the room while the network was down');
+  state.failPosts = 0;
+  await A.waitForSelector('.m .x:has-text("typed while offline")', { timeout: 60000 });
+  ok(true, 'delivered automatically once the network came back');
+  await E.waitForFunction(() => !document.querySelector('.m .h span.wn'), null, { timeout: 10000 });
+  ok(await E.evaluate(() => Object.keys(V.vault.outbox || {}).length) === 0, 'outbox is emptied after delivery');
 
   ok(!errs.length, 'no page errors' + (errs.length ? ': ' + JSON.stringify(errs) : ''));
   await B.screenshot({ path: path.join(os.tmpdir(), 'vathur-e2e-B.png') });

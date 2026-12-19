@@ -5,9 +5,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const html = fs.readFileSync(path.join(here, '..', 'vathur.html'), 'utf8');
 const code = html.split('// <CRYPTO>')[1].split('// </CRYPTO>')[0];
 const api = new Function('crypto','TextEncoder','TextDecoder','btoa','atob', code + `
-return {newIdentity,loadSigner,fingerprint,vaultCreate,vaultOpen,makeRoom,seal,open,parseInvite,newSecret,ed25519Supported,b64,unb64,EPOCH,sealFile,openFile,sniffImage,parseImgCtl,fileUrlOk,MAX_IMG_BYTES};`)
+return {newIdentity,loadSigner,fingerprint,vaultCreate,vaultOpen,makeRoom,seal,open,parseInvite,newSecret,ed25519Supported,b64,unb64,EPOCH,sealFile,openFile,sniffImage,parseImgCtl,fileUrlOk,MAX_IMG_BYTES,splitBlob,joinChunks,CHUNK,MAX_CHUNKS};`)
   (globalThis.crypto, TextEncoder, TextDecoder, btoa, atob);
-const {newIdentity,loadSigner,vaultCreate,vaultOpen,makeRoom,seal,open,parseInvite,newSecret,ed25519Supported,b64,unb64,EPOCH,sealFile,openFile,sniffImage,parseImgCtl,fileUrlOk,MAX_IMG_BYTES}=api;
+const {newIdentity,loadSigner,vaultCreate,vaultOpen,makeRoom,seal,open,parseInvite,newSecret,ed25519Supported,b64,unb64,EPOCH,sealFile,openFile,sniffImage,parseImgCtl,fileUrlOk,MAX_IMG_BYTES,splitBlob,joinChunks,CHUNK,MAX_CHUNKS}=api;
 
 let pass=0, fail=0;
 const ok=(c,n)=>{ c?pass++:fail++; console.log((c?'PASS ':'FAIL ')+n); };
@@ -110,5 +110,28 @@ await rejects(()=>vaultOpen({...blob,i:1},'correct horse battery'),'weak iterati
   const o3 = await open(room2, w3, now);
   ok(o3.x && o3.x.k === 'img0' && o3.x.sz === 3000 && !w3.includes('img0'), 'control message roundtrips and is not visible on the wire');
   ok((await open(room2, w, now)).x === null, 'plain text messages carry no control data');
+}
+
+// ---- chunked upload ----
+{
+  const big = new Uint8Array(CHUNK * 2 + 5000).map((_, i) => (i * 7) % 256);
+  const parts = splitBlob(big);
+  ok(parts.length === 3 && parts[0].length === CHUNK && parts[2].length === 5000, 'blob splits into fixed-size parts');
+  const j = joinChunks(parts);
+  ok(j.length === big.length && j.every((b, i) => b === big[i]), 'parts join back exactly');
+  const id = 'CCCCCCCCCCCC';
+  const { blob, key } = await sealFile(room, big, id);
+  const back = await openFile(room2, joinChunks(splitBlob(blob)), key, id, big.length);
+  ok(back.length === big.length && back.every((b, i) => b === big[i]), 'encrypted file survives split/join and decrypts');
+  { const ps = splitBlob(blob); ps.pop(); await rejects(() => openFile(room, joinChunks(ps), key, id, big.length), 'missing part rejected'); }
+  { const ps = splitBlob(blob); [ps[0], ps[1]] = [ps[1], ps[0]]; await rejects(() => openFile(room, joinChunks(ps), key, id, big.length), 'reordered parts rejected'); }
+  { const ps = splitBlob(blob); ps[1][100] ^= 1; await rejects(() => openFile(room, joinChunks(ps), key, id, big.length), 'one corrupted part rejected'); }
+  const urls = [0, 1, 2].map(i => 'https://ntfy.sh/file/p' + i + '.bin');
+  const g = { k: 'img', id, sz: big.length, urls, key, exp: Date.now() };
+  ok(parseImgCtl(g) && parseImgCtl(g).urls.length === 3, 'urls array accepted');
+  ok(parseImgCtl({ ...g, urls: Array(MAX_CHUNKS + 1).fill(urls[0]) }) === null, 'too many parts rejected');
+  ok(parseImgCtl({ ...g, urls: [] }) === null, 'empty urls rejected');
+  ok(parseImgCtl({ ...g, urls: [1] }) === null, 'non-string url rejected');
+  ok(urls.every(u => fileUrlOk(u, 'https://ntfy.sh')), 'every part url is checked against own relay');
 }
 console.log(`\n${pass} passed, ${fail} failed`); process.exit(fail?1:0);
