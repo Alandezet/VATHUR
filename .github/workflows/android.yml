@@ -7,6 +7,10 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: write   # lets the build post the Gradle failure log on the PR
+
 jobs:
   # ---------------------------------------------------------------- tests
   # crypto + networking/report unit tests, the browser e2e test and the
@@ -51,8 +55,7 @@ jobs:
       - run: npm ci
       - run: npm run sync
       - name: Capacitor sync
-        working-directory: android-app
-        run: npx cap sync android
+        run: npm run cap:sync
       - name: Build debug APK
         working-directory: android-app/android
         shell: bash
@@ -119,8 +122,7 @@ jobs:
       - run: npm ci
       - run: npm run sync
       - name: Capacitor sync
-        working-directory: android-app
-        run: npx cap sync android
+        run: npm run cap:sync
       - name: Build signed release APK
         working-directory: android-app/android
         env:

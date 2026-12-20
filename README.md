@@ -56,19 +56,19 @@ Requires Node 20+ and, for the APK itself, JDK 17 + the Android SDK.
 ```sh
 npm ci                                  # installs Capacitor + Playwright (lockfile committed)
 npm run sync                            # copies vathur.html -> android-app/www/index.html
-cd android-app && npx cap sync android  # copies web assets + plugins into the Android project
+npm run cap:sync                     # = cap sync android: copies web assets + plugins into the Android project
 cd android && ./gradlew assembleDebug
 # -> android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-`android-app/www/` and the copied assets under `android-app/android/` are generated — never edit them by hand; `npm run sync` + `npx cap sync android` regenerate them from `vathur.html`.
+`android-app/www/` and the copied assets under `android-app/android/` are generated — never edit them by hand; `npm run sync` + `npm run cap:sync` regenerate them from `vathur.html`.
 
 ### GitHub Actions
 
 `.github/workflows/android.yml` runs on every push to `main` and on manual dispatch (Actions → Android → Run workflow):
 
 - **Tests** — `npm test` (crypto, networking, report redaction), the Playwright e2e test and the responsive layout checks; the viewport screenshots are uploaded as the `responsive-screenshots` artifact.
-- **Build debug APK** — `npm ci`, `npm run sync`, `npx cap sync android`, `./gradlew assembleDebug`; the APK is uploaded as the **`app-debug`** artifact (`app-debug.apk`).
+- **Build debug APK** — `npm ci`, `npm run sync`, `npm run cap:sync`, `./gradlew assembleDebug`; the APK is uploaded as the **`app-debug`** artifact (`app-debug.apk`).
 - **Build signed release APK** — only runs when all four repository secrets are present: `KEYSTORE_BASE64` (base64 of the keystore), `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`. The keystore is decoded into the build directory at build time and is never committed; without the secrets this job is skipped. The signed APK is uploaded as the **`app-release`** artifact.
 
 ### Install

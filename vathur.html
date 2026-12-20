@@ -444,7 +444,7 @@ async function buildReport(envOver) {
 async function shareReport(text) {
   if (isNativeApp()) {
     try {
-      const Share = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Share;
+      const C = window.Capacitor, Share = C && ((C.Plugins && C.Plugins.Share) || (typeof C.registerPlugin === 'function' && C.registerPlugin('Share')));
       if (!Share) { toast('Share plugin not available'); return; }
       await Share.share({ title: 'VATHUR problem report', text });
       logEvent('ui', 'info', 'report handed to the Android share sheet');
@@ -541,7 +541,7 @@ async function unlock(pass) {
 }
 function wipe() {
   if (!confirm('Delete this vault from this device? Without a backup your identity is gone forever.')) return;
-  localStorage.removeItem(KEY); renderLock();
+  localStorage.removeItem(KEY); try { localStorage.removeItem(LOG_KEY); } catch { } LOG.length = 0; renderLock();
 }
 async function importBackup(ev) {
   const f = ev.target.files[0]; if (!f) return;
@@ -600,13 +600,14 @@ function connect(room) {
     room.online = false;
     logEvent('sse', 'warn', 'error');
     // EventSource retries on its own; after repeated failures in the WebView switch to polling.
-    if (!room.polling && ++room.esErrs >= 3) startPolling(room);
+    // A network blip makes EventSource retry by itself (readyState CONNECTING). An HTTP error (e.g. 429) closes it for good.
+    if (!room.polling && (es.readyState === 2 || ++room.esErrs >= 3)) startPolling(room);
     paintStatus();
   };
   es.onmessage = ev => handleStream(room, ev.data);
 }
 function stopStream(room, quiet) {
-  if (room.pollTimer) { clearInterval(room.pollTimer); room.pollTimer = null; }
+  if (room.pollTimer) { clearTimeout(room.pollTimer); room.pollTimer = null; }
   if (room.es) {
     try { room.es.close(); } catch { }
     room.es = null;
@@ -614,34 +615,40 @@ function stopStream(room, quiet) {
   }
   room.polling = false; room.esErrs = 0;
 }
-// Fallback when the live stream keeps failing in the WebView: poll the JSON endpoint every
-// 3 seconds using the native HTTP stack (in the app) and feed each line through the exact
-// same handler the SSE stream uses (dedupe by nonce is unchanged).
+// Fallback when the live stream keeps failing in the WebView: poll the JSON endpoint using the native HTTP
+// stack (in the app) and feed each line through the exact same handler the SSE stream uses (dedupe by nonce
+// is unchanged). ntfy.sh rate-limits visitors (burst of 60 requests, then about 1 per 10 s), so this polls
+// every 12 s, backs off on HTTP 429, and tries the live stream again every 2 minutes.
+const POLL_MS = 12000, POLL_MAX_MS = 120000, SSE_RETRY_MS = 120000;
 function startPolling(room) {
   if (room.polling) return;
-  room.polling = true;
-  logEvent('sse', 'warn', 'EventSource failed repeatedly; polling /json every 3s instead');
+  room.polling = true; room.pollMs = POLL_MS; room.pollSince = Date.now();
+  logEvent('sse', 'warn', 'live stream failed; polling /json every ' + POLL_MS / 1000 + 's instead');
   try { room.es && room.es.close(); } catch { }
   room.es = null;
   const poll = async () => {
+    room.pollTimer = null;
     if (!room.polling) return;
     const url = `${relayBase()}/${room.topic}/json?poll=1&since=${encodeURIComponent(room.lastId || '12h')}`;
     try {
       const r = await netGet(url, { timeoutMs: 15000 });
       if (!r.ok) { const e = new Error('poll HTTP ' + r.status); e.status = r.status; throw e; }
       const txt = await r.text();
+      if (!room.polling) return;                              // stopped while we were waiting
       for (const line of txt.split('\n')) if (line.trim()) await handleStream(room, line);
       if (!room.online) logEvent('sse', 'info', 'polling is working');
-      room.online = true; room.pollErr = null;
+      room.online = true; room.pollErr = null; room.pollMs = POLL_MS;
+      if (Date.now() - room.pollSince > SSE_RETRY_MS) { logEvent('sse', 'info', 'trying the live stream again'); connect(room); return; }
     } catch (e) {
       room.online = false;
       const st = (e && e.status) || 'net';
+      room.pollMs = st === 429 ? Math.min(room.pollMs * 2, POLL_MAX_MS) : Math.min(room.pollMs * 1.5, 30000);
       if (room.pollErr !== st) logEvent('sse', 'warn', 'poll failed', { method: 'GET', status: e && e.status, err: (e && e.message) || String(e), native: isNativeApp() });
       room.pollErr = st;
     }
     paintStatus();
+    if (room.polling) room.pollTimer = setTimeout(poll, room.pollMs + Math.random() * 1000);
   };
-  room.pollTimer = setInterval(poll, 3000);
   poll();
 }
 // The message handler, shared by the SSE stream and the polling fallback. Do not change
@@ -730,7 +737,7 @@ const vathurNative = () => {
   if (!_vn && window.Capacitor && typeof window.Capacitor.registerPlugin === 'function') _vn = window.Capacitor.registerPlugin('VathurNative');
   return _vn;
 };
-const capHttp = () => (typeof window !== 'undefined' && (window.CapacitorHttp || (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp))) || null;
+const capHttp = () => (typeof window !== 'undefined' && (window.CapacitorHttp || (window.Capacitor && ((window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp) || (typeof window.Capacitor.registerPlugin === 'function' && window.Capacitor.registerPlugin('CapacitorHttp')))))) || null;
 // Shape a native (CapacitorHttp / VathurNative) response like the fetch responses the callers expect.
 const capResp = r => ({
   ok: r.status >= 200 && r.status < 300,
@@ -866,7 +873,7 @@ async function postOnce(room, body) {
   try { r = await netPost(`${pubBase()}/${room.topic}`, body); }
   catch (e) {
     logEvent('outbox', 'error', 'publish failed: ' + ((e && e.message) || e), { err: (e && e.message) || String(e), native: isNativeApp() });
-    if (isNetErr(e)) e.message = blockedHint() + ' (' + e.message + ')';
+    if (isNetErr(e) || isNativeApp()) e.message = blockedHint() + ' (' + e.message + ')';
     throw e;
   }
   if (!r.ok) {
@@ -885,7 +892,7 @@ async function putChunk(room, part, onFail) {
     try { r = await netPut(`${pubBase()}/${room.topic}`, part, { 'X-Filename': 'v.bin' }); }
     catch (e) {
       logEvent('image', 'error', 'upload failed: ' + ((e && e.message) || e), { err: (e && e.message) || String(e), native: isNativeApp() });
-      if (isNetErr(e)) e.message = blockedHint() + ' (' + e.message + ')';
+      if (isNetErr(e) || isNativeApp()) e.message = blockedHint() + ' (' + e.message + ')';
       throw e;
     }
     if (!r.ok) { logEvent('image', 'error', 'upload refused', { status: r.status, native: isNativeApp() }); throw httpErr('upload refused', r.status); }

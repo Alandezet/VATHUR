@@ -25,6 +25,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.Iterator;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -72,9 +73,11 @@ public class VathurNative extends Plugin {
                 conn.setDoOutput(true);
                 conn.setFixedLengthStreamingMode(body.length);
                 // Deliberately no Origin / Referer — see the class comment.
-                for (String key : headers.keys()) {
+                Iterator<String> keys = headers.keys();          // JSONObject.keys() is an Iterator, not an Iterable
+                while (keys.hasNext()) {
+                    String key = keys.next();
                     String value = headers.getString(key);
-                    if (value != null) conn.setRequestProperty(key, value);
+                    if (value != null && !key.equalsIgnoreCase("origin") && !key.equalsIgnoreCase("referer")) conn.setRequestProperty(key, value);
                 }
                 if (conn.getRequestProperty("Content-Type") == null) {
                     conn.setRequestProperty("Content-Type", "application/octet-stream");
@@ -159,6 +162,8 @@ public class VathurNative extends Plugin {
                 byte[] bytes = Base64.decode(b64, Base64.DEFAULT);
                 File dir = new File(getContext().getCacheDir(), "share");
                 if (!dir.exists() && !dir.mkdirs()) throw new IOExceptionLike("could not create dir");
+                File[] old = dir.listFiles();                      // don't leave earlier exports (backups, reports) in the cache
+                if (old != null) for (File f : old) f.delete();
                 // keep the name flat and safe — it becomes a file name on disk
                 File file = new File(dir, new File(name).getName());
                 try (FileOutputStream os = new FileOutputStream(file)) {
