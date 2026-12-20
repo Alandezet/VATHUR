@@ -30,19 +30,20 @@ Does **not** provide:
 - **Hard guarantees on identity.** A new member's key is trusted on first sight until you verify the fingerprint.
 - **Audited code.** It uses the browser's Web Crypto only, but this project has not had an independent review.
 
-## ntfy.sh and "Failed to fetch"
+## ntfy.sh blocks publishing from web pages (and the fix: relay.py)
 
-The ntfy docs state: *"ntfy.sh blocks publishing from web pages on other websites, with or without an access token."* A page opened from a file, GitHub Pages or anywhere other than ntfy.sh itself can **read** a topic (the live stream works, the dot is green) but the browser refuses to read the reply to a **publish**, so `fetch()` fails with "Failed to fetch". The ntfy.sh web app itself is unaffected because it is the same site.
+Since about 17 Dec 2026 ntfy.sh rejects every publish that comes from a web page on another website (HTTP 403, any method, with or without a token; local HTML files count too). Reading still works, so the live stream is fine but sending fails with "Failed to fetch". See the ntfy docs, "Publishing from a website". A web page can't start programs or listen on a port, so the fix has to run outside the browser.
 
-What VATHUR does about it (it tries these in order and remembers which one works):
-1. normal `POST`;
-2. if the message arrived anyway but the reply was hidden, "blind" `POST` confirmed over your live stream;
-3. if the relay refuses cross-site POSTs outright, **publish by plain GET** (`/topic/publish?message=…`, documented by ntfy). A blind GET carries no `Origin` header, which is what cross-site blocks normally look at. Delivery is again confirmed over the live stream.
+**Use `relay.py`** (Python 3, standard library only, works in Termux):
 
-Details:
-- **Text.** If a send fails that way, it checks whether the message came back over your own live stream. If it did, the relay accepted it and only hid the reply, so VATHUR switches to "blind" sends (`no-cors`) and confirms each message through the stream instead of the HTTP reply. A message that merely got dropped by a bad network is never mistaken for this: it is retried.
-- **Images** need a custom upload header, which the browser can only send after a permission check that ntfy.sh denies to other websites. VATHUR says so immediately instead of retrying for minutes. To send images, point **Settings → relay server** at your own ntfy server (a default self-hosted ntfy allows it).
-- **Relay → Test connection** shows which of these cases you are in (steps: reach relay, normal send, blind send, plain GET).
+```
+python3 relay.py
+```
+then open **http://127.0.0.1:8787/** in your browser. relay.py serves `vathur.html` itself and publishes for it, so there is nothing to configure. It sees only ciphertext, listens on 127.0.0.1 only, forwards only `vathur-<32 hex>` topics, and sends no Origin/Referer to ntfy.
+
+If you prefer to open `vathur.html` as a file, run `relay.py` and put `http://127.0.0.1:8787` into **Settings → Publish helper**. Own ntfy server? Leave the helper blank; self-hosted ntfy has no such block (`python3 relay.py --upstream https://your.server` works too).
+
+Images are uploaded the same way. ntfy.sh limits: 250 messages/day, 2 MB per file, 20 MB of uploads per visitor. **Relay → Test connection** checks read side, helper and a real send.
 
 ## Tests
 
