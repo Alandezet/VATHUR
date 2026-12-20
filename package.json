@@ -1,0 +1,24 @@
+{
+  "name": "vathur",
+  "private": true,
+  "version": "1.0.0",
+  "description": "VATHUR — encrypted messenger in one HTML file, packaged as an Android APK with Capacitor",
+  "scripts": {
+    "sync": "node android-app/scripts/sync.mjs",
+    "test": "node tests/crypto.test.mjs && node tests/net.test.mjs && node tests/origin.test.mjs && node tests/report.test.mjs",
+    "e2e": "node tests/e2e.cjs",
+    "responsive": "node tests/responsive.cjs",
+    "test:all": "npm test && npm run e2e && npm run responsive",
+    "icons": "node android-app/scripts/gen-icons.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "6.2.4",
+    "@capacitor/core": "6.2.4",
+    "@capacitor/keyboard": "6.0.4",
+    "@capacitor/share": "6.0.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "6.2.4",
+    "playwright": "1.66.1"
+  }
+}
