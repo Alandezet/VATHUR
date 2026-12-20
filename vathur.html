@@ -2,68 +2,75 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https: http://localhost:* http://127.0.0.1:*; img-src blob:; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https: http://localhost:* https://localhost http://127.0.0.1:* capacitor://localhost; img-src blob:; base-uri 'none'; form-action 'none'">
 <title>VATHUR</title>
 <style>
 :root{--bg:#0b0d10;--panel:#12161b;--line:#222a33;--txt:#e6edf3;--dim:#8b98a5;--acc:#4ade80;--warn:#fbbf24;--bad:#f87171;--me:#13261a}
 *{box-sizing:border-box}
-html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+html,body{height:100vh;height:100dvh;margin:0;background:var(--bg);color:var(--txt);font:0.9375rem/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
 #root{height:100%}
 button,input{font:inherit;color:inherit}
-button{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;cursor:pointer}
+button{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;cursor:pointer;min-height:44px;min-width:44px}
 button:hover{border-color:var(--acc)}
 button.primary{background:var(--acc);color:#04130a;border-color:var(--acc);font-weight:600}
 button.link{background:none;border:none;color:var(--dim);padding:4px;text-decoration:underline}
-input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;outline:none}
+input{width:100%;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px 12px;outline:none;min-height:44px}
 input:focus{border-color:var(--acc)}
-label{display:block;color:var(--dim);font-size:13px;margin:12px 0 4px}
+label{display:block;color:var(--dim);font-size:0.8125rem;margin:12px 0 4px}
 .logo{font-weight:800;letter-spacing:.35em;color:var(--acc)}
-.sub{color:var(--dim);font-size:13px}
-.center{min-height:100%;display:flex;align-items:center;justify-content:center;padding:16px}
+.sub{color:var(--dim);font-size:0.8125rem}
+.center{min-height:100%;display:flex;padding:16px;overflow:auto}
+.center>.card{margin:auto}
 .card{width:100%;max-width:400px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:24px}
-.err{color:var(--bad);font-size:13px;min-height:18px;margin-top:8px}
+.err{color:var(--bad);font-size:0.8125rem;min-height:18px;margin-top:8px}
 #app{display:flex;height:100%}
 #side{width:240px;background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column}
 #side header{padding:14px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center}
 #rooms{flex:1;overflow:auto;padding:8px}
-.room{padding:9px 10px;border-radius:8px;cursor:pointer;display:flex;justify-content:space-between;gap:8px}
+.room{padding:9px 10px;border-radius:8px;cursor:pointer;display:flex;justify-content:space-between;gap:8px;min-height:44px;align-items:center;overflow-wrap:anywhere}
 .room:hover{background:#1a2027}.room.on{background:#1d2630}
-.badge{background:var(--acc);color:#04130a;border-radius:10px;padding:0 7px;font-size:12px;font-weight:700}
+.badge{background:var(--acc);color:#04130a;border-radius:10px;padding:0 7px;font-size:0.75rem;font-weight:700}
 #side footer{padding:10px;border-top:1px solid var(--line);display:flex;gap:8px;flex-wrap:wrap}
 #main{flex:1;display:flex;flex-direction:column;min-width:0}
-#top{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
-#top .t{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+#top{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#top .t{flex:1 1 auto;min-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
 #menu{display:none}
 .dot{width:9px;height:9px;border-radius:50%;background:var(--bad)}.dot.on{background:var(--acc)}
 #msgs{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
 .m{max-width:760px;padding:8px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
 .m.me{background:var(--me);align-self:flex-end}
-.m .h{font-size:12px;color:var(--dim);display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.m .h{font-size:0.75rem;color:var(--dim);display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 .m .h b{color:var(--txt);cursor:pointer}
 .m .x{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px}
 .ok{color:var(--acc)}.wn{color:var(--warn)}
 .empty{margin:auto;text-align:center;color:var(--dim)}
-#comp{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line)}
-.ov .card{max-height:92vh;overflow:auto}
+#comp{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line);flex-wrap:wrap}
+#comp input{flex:1 1 120px;min-width:0}
+.ov .card{max-height:90vh;max-height:90dvh;overflow:auto}
 a.btn{display:inline-block;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px;color:var(--txt);text-decoration:none}
 a.btn:hover{border-color:var(--acc)}
-.raw,.testout{font-family:ui-monospace,Menlo,monospace;font-size:11px;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:130px;overflow:auto;word-break:break-all;margin-top:6px;user-select:all}
-.chk{font-size:13px;margin-top:4px}
+.raw,.testout{font-family:ui-monospace,Menlo,monospace;font-size:0.6875rem;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:130px;overflow:auto;word-break:break-all;margin-top:6px;user-select:all}
+.chk{font-size:0.8125rem;margin-top:4px}
 .ov{position:fixed;inset:0;background:#000a;display:flex;align-items:center;justify-content:center;padding:16px;z-index:5}
-.fp{font-family:ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;word-break:break-all;user-select:all}
+.fp{font-family:ui-monospace,Menlo,monospace;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:10px;word-break:break-all;overflow-wrap:anywhere;user-select:all}
 .row{display:flex;gap:8px;margin-top:14px;flex-wrap:wrap}
-#toast{position:fixed;bottom:76px;left:50%;transform:translateX(-50%);background:#222a33;border:1px solid var(--line);padding:8px 14px;border-radius:8px;display:none;z-index:9;max-width:90%}
+#toast{position:fixed;bottom:calc(76px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:#222a33;border:1px solid var(--line);padding:8px 14px;border-radius:8px;display:none;z-index:9;max-width:min(92%,480px);overflow-wrap:anywhere;text-align:center;justify-content:center;align-items:center;gap:4px;flex-wrap:wrap}
 .pic{max-width:100%;max-height:320px;border-radius:8px;display:block;margin-top:6px;cursor:zoom-in;background:#000}
-.note{font-size:12px;margin-top:6px;color:var(--dim)}
+.note{font-size:0.75rem;margin-top:6px;color:var(--dim)}
 .note.warnbox{color:var(--warn);border:1px solid var(--warn);border-radius:8px;padding:6px 8px}
 .note.bad{color:var(--bad)}
 .bar{height:4px;background:var(--line);border-radius:2px;overflow:hidden;margin-top:8px}
 .bar i{display:block;width:40%;height:100%;background:var(--acc);animation:slide 1.2s infinite ease-in-out}
 @keyframes slide{0%{transform:translateX(-100%)}100%{transform:translateX(250%)}}
-.mini{padding:4px 10px;font-size:13px;margin-top:6px}
+.mini{padding:4px 10px;font-size:0.8125rem;margin-top:6px}
 #att{padding:8px 10px}
-@media(max-width:700px){#side{position:fixed;inset:0 auto 0 0;z-index:4;transform:translateX(-100%);transition:transform .15s}#side.open{transform:none}#menu{display:inline-block}}
+/* Phones / small screens (< 700 px): one column, room list as a drawer over the chat. */
+@media(max-width:699.98px){#side{position:fixed;inset:0 auto 0 0;z-index:4;width:min(86vw,300px);transform:translateX(-100%);transition:transform .15s}#side.open{transform:none}#menu{display:inline-block}}
+/* Report-a-problem dialog */
+.reportbox{font-family:ui-monospace,Menlo,monospace;font-size:0.6875rem;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:52vh;max-height:52dvh;user-select:text;margin-top:6px}
+.repwarn{color:var(--warn);font-size:0.75rem;font-weight:600;margin-bottom:6px}
 </style>
 </head>
 <body>
@@ -256,9 +263,11 @@ let V = null;        // { vault, ctx, ident, myFp }
 let rooms = [];      // runtime room objects
 let cur = null;
 
-function toast(msg) {
-  const t = $('toast'); t.textContent = msg; t.style.display = 'block';
-  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = 'none', 2800);
+function toast(msg, action) {
+  const t = $('toast'); t.replaceChildren(document.createTextNode(String(msg)));
+  if (action) t.append(h('button', { class: 'link', onclick: () => { t.style.display = 'none'; action.onclick(); } }, action.label));
+  t.style.display = 'inline-flex';
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = 'none', action ? 6000 : 2800);
 }
 function modal(...nodes) {
   const ov = h('div', { class: 'ov', onclick: e => { if (e.target === ov) ov.remove(); } },
@@ -270,6 +279,215 @@ async function copy(text) {
   catch { toast('Copy failed, select and copy manually'); }
 }
 const persist = async () => localStorage.setItem(KEY, JSON.stringify(await vaultSeal(V.vault, V.ctx)));
+
+// ======================= DIAGNOSTIC LOG + PROBLEM REPORT =======================
+// A ring buffer of the last 300 events, in memory only, plus a small capped copy in
+// localStorage under its own key (NOT part of the encrypted vault). Everything that goes
+// in here passes through sanitize() first: no secrets, no plaintext, no full topics.
+// <REPORT>
+const LOG_KEY = 'vathur.log.v1';      // separate key from the vault; contains no secrets
+const LOG_CAP = 300, LOG_PERSIST_CAP = 60;
+const T0 = Date.now();
+const LOG = [];
+let vaultFails = 0;                   // wrong-passphrase attempts (never the passphrase itself)
+let lastRelayTest = null;             // result of Relay -> Test connection, if it was run
+const APP_VERSION = '1.0.0';
+
+// Redact a URL down to scheme + host, with topic / file ids replaced by placeholders.
+const redactUrl = u => {
+  try {
+    const p = new URL(String(u));
+    const path = p.pathname
+      .replace(/\/vathur-[0-9a-f]{32}/g, '/<topic>')
+      .replace(/\/file\/[^/?#]+/g, '/file/<file>');
+    return p.protocol + '//' + p.host + path;
+  } catch { return '<url>'; }
+};
+// Strip anything that could be a secret from text headed for the log or the report:
+// invite codes, full topics, URLs with paths, long base64/hex runs.
+function sanitize(s) {
+  return String(s)
+    .replace(/VATHUR1:[A-Za-z0-9_-]{8,}/g, 'VATHUR1:<redacted>')
+    .replace(/https?:\/\/[^\s"'`<>)\]]+/g, m => redactUrl(m))
+    .replace(/vathur-[0-9a-f]{32}/g, 'vathur-<topic>')
+    .replace(/[A-Za-z0-9+/]{24,}={0,2}/g, '<b64>')     // long base64/hex runs (>= 24 chars)
+    .replace(/\b[0-9a-f]{24,}\b/gi, '<hex>');
+}
+function persistLog() {
+  // Persist on every event: the copy exists for exactly the case where the app crashes
+  // right after logging, so it must never lag behind by more than zero events.
+  try {
+    localStorage.setItem(LOG_KEY, JSON.stringify(LOG.slice(-LOG_PERSIST_CAP)));
+  } catch { /* no storage: the in-memory buffer still works */ }
+}
+// area: net | crypto | ui | outbox | image | sse   level: debug | info | warn | error
+// net = { method, status, ms, err, native } for network calls (native = Android HTTP stack).
+function logEvent(area, level, msg, net) {
+  const e = { t: Date.now() - T0, level, area, msg: sanitize(msg) };
+  if (net) {
+    e.net = {};
+    if (net.method) e.net.method = String(net.method);
+    if (net.status != null) e.net.status = net.status;
+    if (net.ms != null) e.net.ms = Math.round(net.ms);
+    if (net.err) e.net.err = sanitize(net.err).slice(0, 200);
+    if (net.native != null) e.net.native = !!net.native;
+  }
+  LOG.push(e);
+  while (LOG.length > LOG_CAP) LOG.shift();
+  persistLog();
+}
+function reportEnv() {
+  const nav = (typeof navigator !== 'undefined') ? navigator : {};
+  let fontScale = 1;
+  try { if (typeof getComputedStyle === 'function') fontScale = +(parseFloat(getComputedStyle(document.documentElement).fontSize) / 16).toFixed(2) || 1; } catch { }
+  const vv = (typeof window !== 'undefined' && window.visualViewport) || null;
+  return {
+    userAgent: nav.userAgent || 'unknown',
+    lang: nav.language || 'unknown',
+    onLine: typeof nav.onLine === 'boolean' ? nav.onLine : true,
+    conn: (nav.connection && nav.connection.effectiveType) ? 'connection: ' + nav.connection.effectiveType : '',
+    width: typeof innerWidth === 'number' ? innerWidth : 'n/a',
+    height: typeof innerHeight === 'number' ? innerHeight : 'n/a',
+    dpr: typeof devicePixelRatio === 'number' ? devicePixelRatio : 'n/a',
+    fontScale,
+    tz: -new Date().getTimezoneOffset(),
+  };
+}
+const reportMode = () => (isNativeApp() ? 'Android app' : usingHelper() ? 'web+relay.py' : 'web');
+function buildStamp() {
+  try {
+    const m = document.querySelector('meta[name="vathur:build"]');
+    if (m && m.content) return m.content;
+  } catch { /* no document (node test) */ }
+  return 'dev';
+}
+// Plain-text report for the "Report a problem" dialog. Never includes messages, names,
+// keys, invite codes or full topics. Reads only local state; makes no network requests.
+async function buildReport(envOver) {
+  const env = Object.assign(reportEnv(), envOver || {});
+  let version = APP_VERSION, android = '';
+  if (isNativeApp()) {
+    try {
+      const p = vathurNative();
+      const d = p ? await p.deviceInfo() : null;
+      if (d) { version = d.versionName || version; android = `${d.release || '?'} (${d.manufacturer || '?'} ${d.model || '?'})`; }
+    } catch { android = 'unavailable'; }
+  }
+  const L = [];
+  L.push('VATHUR problem report');
+  L.push('This report contains no messages, names, keys or invite codes. Read it before sharing.');
+  L.push('');
+  L.push('-- app');
+  L.push('version: ' + version);
+  L.push('build: ' + buildStamp());
+  L.push('mode: ' + reportMode());
+  L.push('useragent: ' + sanitize(env.userAgent));
+  if (android) L.push('android: ' + sanitize(android));
+  L.push(`screen: ${env.width}x${env.height}, dpr ${env.dpr}, fontScale ${env.fontScale}, lang ${sanitize(env.lang)}, tzOffset ${env.tz}`);
+  L.push('network: ' + (env.onLine ? 'online' : 'offline') + (env.conn ? ', ' + sanitize(env.conn) : ''));
+  L.push('');
+  L.push('-- settings (no secrets)');
+  L.push('server: ' + (V && V.vault && V.vault.server ? redactUrl(V.vault.server) : 'n/a'));
+  L.push('publish helper set: ' + (usingHelper() ? 'yes' : 'no'));
+  L.push('isNativePlatform: ' + isNativeApp());
+  L.push('vault unlock failures: ' + vaultFails);
+  L.push('');
+  L.push('-- rooms: ' + (rooms ? rooms.length : 0));
+  for (let i = 0; i < (rooms || []).length; i++) {
+    const r = rooms[i];
+    let topicHash = '?';                       // first 8 hex of SHA-256(topic) — never the topic
+    try {
+      const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(r.topic));
+      topicHash = [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 8);
+    } catch { }
+    const imgs = { pending: 0, loading: 0, ready: 0, expired: 0, failed: 0 };
+    if (r.imgs && r.imgs.forEach) r.imgs.forEach(e => { if (imgs[e.state] != null) imgs[e.state]++; });
+    const outbox = (V && V.vault && V.vault.outbox) ? Object.values(V.vault.outbox).filter(o => o && o.topic === r.topic).length : 0;
+    const unfinished = (r.msgs || []).filter(m => m.state === 'failed' || m.state === 'sending').length;
+    const last = (r.msgs && r.msgs.length) ? Math.max(...r.msgs.map(m => m.ts || 0)) : 0;
+    const ago = last ? Math.max(0, Math.round((Date.now() - last) / 1000)) + 's ago' : 'never';
+    const sse = r.polling ? 'polling' : (r.es ? (r.online ? 'open' : 'closed') : 'none');
+    L.push(`room ${i + 1}: topicHash ${topicHash}, sse ${sse}, lastMsg ${ago}, msgs ${(r.msgs || []).length}, outbox ${outbox + unfinished}, imgs pending ${imgs.pending} loading ${imgs.loading} ready ${imgs.ready} expired ${imgs.expired} failed ${imgs.failed}`);
+  }
+  L.push('');
+  L.push('-- relay test');
+  if (lastRelayTest) {
+    L.push('ran: ' + new Date(lastRelayTest.at).toISOString());
+    for (const line of lastRelayTest.lines) L.push('  ' + sanitize(line));
+    L.push('verdict: ' + sanitize(lastRelayTest.verdict));
+  } else L.push('not run (open Relay -> Test connection, or use "Run test now and include it")');
+  L.push('');
+  const logLines = LOG.map(e => {
+    let s = `[${e.t}ms] ${String(e.level).toUpperCase()} ${e.area} ${e.msg}`;
+    if (e.net) {
+      const n = [];
+      if (e.net.method) n.push(e.net.method);
+      if (e.net.status != null) n.push('status=' + e.net.status);
+      if (e.net.ms != null) n.push('ms=' + e.net.ms);
+      if (e.net.err) n.push('err=' + e.net.err);
+      if (e.net.native != null) n.push(e.net.native ? 'native' : 'fetch');
+      if (n.length) s += ' | ' + n.join(' ');
+    }
+    return s;
+  });
+  // Keep the report under ~40 KB: drop the oldest log entries first.
+  let head = L.join('\n');
+  let start = 0;
+  while (start < logLines.length && head.length + logLines.slice(start).join('\n').length > 38000) start++;
+  head += '-- log (' + (logLines.length - start) + ' of ' + logLines.length + ' events shown)\n';
+  head += logLines.slice(start).join('\n');
+  if (start > 0) head += `\n(${start} older log entries dropped to keep the report small)`;
+  return head;
+}
+// Share the report (Android share sheet) or download it (web build). Nothing is sent
+// anywhere automatically — the user picks the destination in the share sheet / downloads.
+async function shareReport(text) {
+  if (isNativeApp()) {
+    try {
+      const Share = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Share;
+      if (!Share) { toast('Share plugin not available'); return; }
+      await Share.share({ title: 'VATHUR problem report', text });
+      logEvent('ui', 'info', 'report handed to the Android share sheet');
+    } catch { toast('Sharing was cancelled'); }
+  } else {
+    try {
+      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+      const a = h('a', { href: url, download: 'vathur-report.txt' });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      toast('Report downloaded as vathur-report.txt');
+    } catch { toast('Download failed'); }
+  }
+}
+function reportDialog() {
+  const box = h('div', { class: 'reportbox' }, 'Building report…');
+  const refresh = async () => {
+    try { box.textContent = await buildReport(); }
+    catch (e) { box.textContent = 'Could not build the report: ' + sanitize((e && e.message) || e); }
+  };
+  const runBtn = h('button', {
+    onclick: async () => {
+      const room = cur || rooms[0];
+      if (!room) { toast('Join a room first, then run the test'); return; }
+      runBtn.disabled = true; runBtn.textContent = 'Testing…';
+      try { await testRelay(room, null); }
+      catch (e) { logEvent('net', 'warn', 'relay test failed: ' + ((e && e.message) || e)); }
+      runBtn.disabled = false; runBtn.textContent = 'Run test now and include it';
+      refresh();
+    }
+  }, 'Run test now and include it');
+  const ov = modal(
+    h('div', { class: 'logo' }, 'REPORT A PROBLEM'),
+    h('div', { class: 'repwarn' }, 'This report contains no messages, names, keys or invite codes. Read it before sharing.'),
+    box,
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', onclick: () => copy(box.textContent) }, 'Copy report'),
+      h('button', { onclick: () => shareReport(box.textContent) }, 'Share / save as file'),
+      runBtn,
+      h('button', { onclick: () => ov.remove() }, 'Close')));
+  refresh();
+}
+// </REPORT>
 
 // ---------- lock screen ----------
 function renderFatal(msg) {
@@ -313,7 +531,12 @@ async function create(name, pass, pass2) {
 async function unlock(pass) {
   let r;
   try { r = await vaultOpen(JSON.parse(localStorage.getItem(KEY)), pass); }
-  catch { throw new Error('Wrong passphrase or damaged vault'); }
+  catch {
+    vaultFails++;
+    logEvent('crypto', 'warn', 'vault unlock failed (attempt ' + vaultFails + ')');   // never the passphrase
+    throw new Error('Wrong passphrase or damaged vault');
+  }
+  logEvent('crypto', 'info', 'vault unlocked');
   await start(r.vault, r.ctx);
 }
 function wipe() {
@@ -330,7 +553,17 @@ async function importBackup(ev) {
   } catch { toast('Not a valid VATHUR backup'); }
 }
 function exportBackup() {
-  const url = URL.createObjectURL(new Blob([localStorage.getItem(KEY)], { type: 'application/json' }));
+  const data = localStorage.getItem(KEY);
+  if (isNativeApp()) {
+    // The WebView does not download blob: URLs; hand the file to the Android share sheet instead.
+    const p = vathurNative();
+    if (!p) { toast('Export is not available'); return; }
+    p.shareFile({ name: 'vathur-backup.json', mime: 'application/json', base64: b64(enc.encode(data)) })
+      .then(() => toast('Choose where to save the backup'))
+      .catch(err => toast('Export failed: ' + sanitize((err && err.message) || err)));
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([data], { type: 'application/json' }));
   const a = h('a', { href: url, download: 'vathur-backup.json' }); document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
@@ -357,33 +590,85 @@ async function attach(r) {
   connect(room); return room;
 }
 function connect(room) {
-  const url = `${V.vault.server.replace(/\/+$/, '')}/${room.topic}/sse?since=12h`;
+  stopStream(room, true);                    // close a previous stream/poller, if any
+  room.online = false; room.esErrs = 0; room.pollErr = null;
+  const url = `${relayBase()}/${room.topic}/sse?since=12h`;
   const es = new EventSource(url); room.es = es;
-  es.onopen = () => { room.online = true; paintStatus(); };
-  es.onerror = () => { room.online = false; paintStatus(); };
-  es.onmessage = async ev => {
-    let o; try { o = JSON.parse(ev.data); } catch { return; }
-    if (o.event !== 'message' || typeof o.message !== 'string') return;
-    let m; try { m = await open(room, o.message); } catch { return; }   // drop anything that fails auth
-    room.acks.add(m.nonce);                      // lets a sender confirm its own message arrived, whatever the HTTP reply said
-    if (room.seen.has(m.nonce)) return;
-    room.seen.add(m.nonce);
-    if (!(m.x && m.x.k === 'ping')) {
-      (room.raws ||= []).push({ raw: o.message, user: m.user, text: m.text, ctl: !!m.x });   // for the Relay inspector
-      if (room.raws.length > 6) room.raws.shift();
-    }
-    const pins = (V.vault.pins[room.topic] ||= {});
-    if (!pins[m.user]) { pins[m.user] = m.fp; persist(); }
-    m.warn = pins[m.user] !== m.fp;
-    if (m.x) {                                   // control message: valid image event or dropped
-      const x = parseImgCtl(m.x);
-      if (!x) return;
-      handleImg(room, m, x);
-      return;
-    }
-    room.msgs.push(m); room.msgs.sort((a, b) => a.ts - b.ts);
-    touch(room);
+  logEvent('sse', 'info', 'connecting ' + redactUrl(url));
+  es.onopen = () => { room.online = true; room.esErrs = 0; logEvent('sse', 'info', 'open'); paintStatus(); };
+  es.onerror = () => {
+    room.online = false;
+    logEvent('sse', 'warn', 'error');
+    // EventSource retries on its own; after repeated failures in the WebView switch to polling.
+    if (!room.polling && ++room.esErrs >= 3) startPolling(room);
+    paintStatus();
   };
+  es.onmessage = ev => handleStream(room, ev.data);
+}
+function stopStream(room, quiet) {
+  if (room.pollTimer) { clearInterval(room.pollTimer); room.pollTimer = null; }
+  if (room.es) {
+    try { room.es.close(); } catch { }
+    room.es = null;
+    if (!quiet) logEvent('sse', 'info', 'closed');
+  }
+  room.polling = false; room.esErrs = 0;
+}
+// Fallback when the live stream keeps failing in the WebView: poll the JSON endpoint every
+// 3 seconds using the native HTTP stack (in the app) and feed each line through the exact
+// same handler the SSE stream uses (dedupe by nonce is unchanged).
+function startPolling(room) {
+  if (room.polling) return;
+  room.polling = true;
+  logEvent('sse', 'warn', 'EventSource failed repeatedly; polling /json every 3s instead');
+  try { room.es && room.es.close(); } catch { }
+  room.es = null;
+  const poll = async () => {
+    if (!room.polling) return;
+    const url = `${relayBase()}/${room.topic}/json?poll=1&since=${encodeURIComponent(room.lastId || '12h')}`;
+    try {
+      const r = await netGet(url, { timeoutMs: 15000 });
+      if (!r.ok) { const e = new Error('poll HTTP ' + r.status); e.status = r.status; throw e; }
+      const txt = await r.text();
+      for (const line of txt.split('\n')) if (line.trim()) await handleStream(room, line);
+      if (!room.online) logEvent('sse', 'info', 'polling is working');
+      room.online = true; room.pollErr = null;
+    } catch (e) {
+      room.online = false;
+      const st = (e && e.status) || 'net';
+      if (room.pollErr !== st) logEvent('sse', 'warn', 'poll failed', { method: 'GET', status: e && e.status, err: (e && e.message) || String(e), native: isNativeApp() });
+      room.pollErr = st;
+    }
+    paintStatus();
+  };
+  room.pollTimer = setInterval(poll, 3000);
+  poll();
+}
+// The message handler, shared by the SSE stream and the polling fallback. Do not change
+// the handling logic: auth failures are dropped, duplicates are ignored by nonce.
+async function handleStream(room, data) {
+  let o; try { o = JSON.parse(data); } catch { return; }
+  if (o.event !== 'message' || typeof o.message !== 'string') return;
+  if (typeof o.id === 'string' && o.id) room.lastId = o.id;   // next poll resumes from here
+  let m; try { m = await open(room, o.message); } catch { return; }   // drop anything that fails auth
+  room.acks.add(m.nonce);                      // lets a sender confirm its own message arrived, whatever the HTTP reply said
+  if (room.seen.has(m.nonce)) return;
+  room.seen.add(m.nonce);
+  if (!(m.x && m.x.k === 'ping')) {
+    (room.raws ||= []).push({ raw: o.message, user: m.user, text: m.text, ctl: !!m.x });   // for the Relay inspector
+    if (room.raws.length > 6) room.raws.shift();
+  }
+  const pins = (V.vault.pins[room.topic] ||= {});
+  if (!pins[m.user]) { pins[m.user] = m.fp; persist(); }
+  m.warn = pins[m.user] !== m.fp;
+  if (m.x) {                                   // control message: valid image event or dropped
+    const x = parseImgCtl(m.x);
+    if (!x) return;
+    handleImg(room, m, x);
+    return;
+  }
+  room.msgs.push(m); room.msgs.sort((a, b) => a.ts - b.ts);
+  touch(room);
 }
 function renderApp() {
   root.replaceChildren(h('div', { id: 'app' },
@@ -423,11 +708,110 @@ function paintMsgs() {
   if (stick) box.scrollTop = box.scrollHeight;
 }
 // ---------- reliable network helpers (for unstable connections) ----------
+// <NET>
+// Native HTTP layer for the Android app (Capacitor).
+// Why: since Dec 2026 ntfy.sh rejects every publish carrying a browser Origin header
+// (HTTP 403, any method). WebView fetch/XHR always send Origin, so in the APK publishing
+// goes through the native stack — HttpURLConnection (CapacitorHttp / VathurNative.put)
+// never sends Origin or Referer.
+// Verified against @capacitor/core 6.2.4 + @capacitor/android 6.2.4 source:
+//  - CapacitorHttp.request() writes a raw string body as-is, but ONLY when a Content-Type
+//    header is present (the native side silently drops the body otherwise).
+//  - A Uint8Array does not survive the JS->native bridge (it is JSON-serialized), and the
+//    built-in dataType:'file' base64 path skips the write entirely below API 26 — so binary
+//    PUTs (ntfy attachment upload) use the small VathurNative.put plugin instead.
+const isNativeApp = () => {
+  try { return !!(window.Capacitor && typeof window.Capacitor.isNativePlatform === 'function' && window.Capacitor.isNativePlatform()); }
+  catch { return false; }
+};
+let _vn = null;
+const vathurNative = () => {
+  if (!isNativeApp()) return null;
+  if (!_vn && window.Capacitor && typeof window.Capacitor.registerPlugin === 'function') _vn = window.Capacitor.registerPlugin('VathurNative');
+  return _vn;
+};
+const capHttp = () => (typeof window !== 'undefined' && (window.CapacitorHttp || (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.CapacitorHttp))) || null;
+// Shape a native (CapacitorHttp / VathurNative) response like the fetch responses the callers expect.
+const capResp = r => ({
+  ok: r.status >= 200 && r.status < 300,
+  status: r.status,
+  headers: r.headers || {},
+  data: r.data,
+  json: async () => (typeof r.data === 'string' ? (r.data.trim() ? JSON.parse(r.data) : null) : r.data),
+  text: async () => (typeof r.data === 'string' ? r.data : (r.data == null ? '' : JSON.stringify(r.data))),
+  bytes: async () => unb64(String(r.data || '').replace(/\s+/g, '')),   // native arraybuffer responses arrive base64
+});
+async function netPost(url, bodyString, timeoutMs = 20000) {
+  const t0 = Date.now(), native = isNativeApp() && !!capHttp();
+  try {
+    if (native) {
+      const r = await capHttp().request({ url, method: 'POST', data: bodyString, headers: { 'Content-Type': 'text/plain' }, connectTimeout: timeoutMs, readTimeout: timeoutMs, responseType: 'text' });
+      logEvent('net', 'info', 'POST ' + redactUrl(url), { method: 'POST', status: r.status, ms: Date.now() - t0, native: true });
+      return capResp(r);
+    }
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { method: 'POST', body: bodyString, headers: { 'Content-Type': 'text/plain' }, signal: ac.signal });
+      logEvent('net', 'info', 'POST ' + redactUrl(url), { method: 'POST', status: r.status, ms: Date.now() - t0, native: false });
+      return { ok: r.ok, status: r.status, json: () => r.json(), text: () => r.text() };
+    } finally { clearTimeout(t); }
+  } catch (e) {
+    logEvent('net', 'error', 'POST failed', { method: 'POST', ms: Date.now() - t0, err: (e && e.name) || 'Error', native });
+    throw (e && e.name === 'AbortError') ? new Error('timed out') : e;
+  }
+}
+async function netPut(url, uint8, headers = {}, timeoutMs = 60000) {
+  const t0 = Date.now(), native = isNativeApp() && !!vathurNative();
+  try {
+    if (native) {
+      const r = await vathurNative().put({ url, base64: b64(uint8), headers, connectTimeout: timeoutMs, readTimeout: timeoutMs });
+      logEvent('net', 'info', 'PUT ' + redactUrl(url), { method: 'PUT', status: r.status, ms: Date.now() - t0, native: true });
+      return capResp(r);
+    }
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { method: 'PUT', headers, body: uint8, signal: ac.signal });
+      logEvent('net', 'info', 'PUT ' + redactUrl(url), { method: 'PUT', status: r.status, ms: Date.now() - t0, native: false });
+      return { ok: r.ok, status: r.status, json: () => r.json(), text: () => r.text() };
+    } finally { clearTimeout(t); }
+  } catch (e) {
+    logEvent('net', 'error', 'PUT failed', { method: 'PUT', ms: Date.now() - t0, err: (e && e.name) || 'Error', native });
+    throw (e && e.name === 'AbortError') ? new Error('timed out') : e;
+  }
+}
+async function netGet(url, { binary = false, timeoutMs = 30000 } = {}) {
+  const t0 = Date.now(), native = isNativeApp() && !!capHttp();
+  try {
+    if (native) {
+      const r = await capHttp().request({ url, method: 'GET', responseType: binary ? 'arraybuffer' : 'text', connectTimeout: timeoutMs, readTimeout: timeoutMs });
+      logEvent('net', 'info', 'GET ' + redactUrl(url), { method: 'GET', status: r.status, ms: Date.now() - t0, native: true });
+      return capResp(r);
+    }
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const r = await fetch(url, { signal: ac.signal, redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' });
+      logEvent('net', 'info', 'GET ' + redactUrl(url), { method: 'GET', status: r.status, ms: Date.now() - t0, native: false });
+      return {
+        ok: r.ok, status: r.status, headers: r.headers,
+        json: () => r.json(), text: () => r.text(),
+        bytes: async () => new Uint8Array(await r.arrayBuffer()),
+      };
+    } finally { clearTimeout(t); }
+  } catch (e) {
+    logEvent('net', 'error', 'GET failed', { method: 'GET', ms: Date.now() - t0, err: (e && e.name) || 'Error', native });
+    throw (e && e.name === 'AbortError') ? new Error('timed out') : e;
+  }
+}
 const relayBase = () => V.vault.server.replace(/\/+$/, '');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function fx(url, opts = {}, ms = 20000) {            // fetch that gives up instead of hanging forever
+  // Reads keep using the browser's own fetch even inside the app: ntfy.sh allows reading
+  // from web pages, and the raw fetch preserves redirect:'error' for image downloads.
+  // (CapacitorHttp.enabled patches window.fetch in the WebView; CapacitorWebFetch is the
+  // original fetch saved by that patch when it installed.)
+  const f = (typeof window !== 'undefined' && window.CapacitorWebFetch) || fetch;
   const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
-  try { return await fetch(url, { ...opts, signal: ac.signal }); }
+  try { return await f.call(typeof window !== 'undefined' ? window : globalThis, url, { ...opts, signal: ac.signal }); }
   catch (e) { throw (e && e.name === 'AbortError') ? new Error('timed out') : e; }
   finally { clearTimeout(t); }
 }
@@ -444,6 +828,8 @@ async function withRetry(fn, { maxMs = 60000, onFail = null, fatal = e => e.fata
     catch (e) {
       n++;
       if (fatal(e) || Date.now() - t0 + wait > maxMs) throw e;
+      logEvent('net', 'warn', 'retry #' + n + ' after "' + ((e && e.message) || e) + '" — waiting ' + wait + 'ms',
+        { err: (e && e.message) || String(e), native: isNativeApp() });
       onFail && onFail(e, n, wait);
       await sleep(wait + Math.random() * 400);
       wait = Math.min(wait * 2, 15000);
@@ -457,39 +843,61 @@ async function waitAck(room, nonce, ms) {                   // did our message c
   return room.acks.has(nonce);
 }
 // ntfy.sh (since Dec 2026) rejects publishes that come from web pages on other websites (HTTP 403, any method).
-// Reading still works. So publishing goes through the optional "publish helper" (relay.py) running on this device;
-// it forwards the already-encrypted bytes as a normal client. Blank = post straight to the relay (self-hosted ntfy).
+// Reading still works. In the WEB build publishing goes through the optional "publish helper" (relay.py) running
+// on this device; it forwards the already-encrypted bytes as a normal client. Blank = post straight to the relay
+// (self-hosted ntfy). In the APK netPost/netPut use the native HTTP stack (no Origin header), so no helper is
+// needed and the helper field is hidden in Settings.
 let autoPub = '';                                        // set when this page was served by relay.py itself
-const pubBase = () => (V.vault.pub || autoPub || V.vault.server).replace(/\/+$/, '');
-const usingHelper = () => !!(V.vault.pub || autoPub);
+const pubBase = () => (isNativeApp() ? V.vault.server : (V.vault.pub || autoPub || V.vault.server)).replace(/\/+$/, '');
+const usingHelper = () => !isNativeApp() && !!(V.vault.pub || autoPub);
 async function detectHelper() {
+  if (isNativeApp()) return;                             // the app never uses relay.py
   if (!/^http:$/.test(location.protocol) || !/^(127\.0\.0\.1|localhost)$/.test(location.hostname)) return;
   try { const r = await fx(location.origin + '/health', {}, 2000); const j = await r.json(); if (j && j.vathur_helper) autoPub = location.origin; } catch (e) { }
 }
-const blockedHint = () => usingHelper()
-  ? 'the publish helper is not reachable. Is relay.py running?'
-  : 'could not publish. ntfy.sh blocks publishing from web pages: run relay.py and set Settings → Publish helper (see README)';
+const blockedHint = () => isNativeApp()
+  ? 'could not publish: the app could not reach the relay (network error)'
+  : usingHelper()
+    ? 'the publish helper is not reachable. Is relay.py running?'
+    : 'could not publish. ntfy.sh blocks publishing from web pages: run relay.py and set Settings → Publish helper (see README)';
 async function postOnce(room, body) {
+  logEvent('outbox', 'info', 'publish attempt');
   let r;
-  try { r = await fx(`${pubBase()}/${room.topic}`, { method: 'POST', body }, 20000); }
-  catch (e) { if (isNetErr(e)) e.message = blockedHint() + ' (' + e.message + ')'; throw e; }
-  if (!r.ok) {
-    const e = httpErr(r.status === 403 && !usingHelper() ? 'relay refused: ntfy.sh blocks publishing from web pages, use the publish helper' : 'relay returned', r.status);
+  try { r = await netPost(`${pubBase()}/${room.topic}`, body); }
+  catch (e) {
+    logEvent('outbox', 'error', 'publish failed: ' + ((e && e.message) || e), { err: (e && e.message) || String(e), native: isNativeApp() });
+    if (isNetErr(e)) e.message = blockedHint() + ' (' + e.message + ')';
     throw e;
   }
+  if (!r.ok) {
+    logEvent('outbox', 'error', 'publish refused', { status: r.status, native: isNativeApp() });
+    const what = r.status === 403 && !usingHelper()
+      ? (isNativeApp() ? 'relay refused to publish (403): ntfy.sh may have changed its rules' : 'relay refused: ntfy.sh blocks publishing from web pages, use the publish helper')
+      : 'relay returned';
+    throw httpErr(what, r.status);
+  }
+  logEvent('outbox', 'info', 'publish ok', { status: r.status });
 }
 const post = (room, body, maxMs = 120000, onFail = null) => withRetry(() => postOnce(room, body), { maxMs, onFail });
 async function putChunk(room, part, onFail) {
   return withRetry(async () => {
     let r;
-    try { r = await fx(`${pubBase()}/${room.topic}`, { method: 'PUT', headers: { 'X-Filename': 'v.bin' }, body: part }, 60000); }
-    catch (e) { if (isNetErr(e)) e.message = blockedHint() + ' (' + e.message + ')'; throw e; }
-    if (!r.ok) throw httpErr('upload refused', r.status);
+    try { r = await netPut(`${pubBase()}/${room.topic}`, part, { 'X-Filename': 'v.bin' }); }
+    catch (e) {
+      logEvent('image', 'error', 'upload failed: ' + ((e && e.message) || e), { err: (e && e.message) || String(e), native: isNativeApp() });
+      if (isNetErr(e)) e.message = blockedHint() + ' (' + e.message + ')';
+      throw e;
+    }
+    if (!r.ok) { logEvent('image', 'error', 'upload refused', { status: r.status, native: isNativeApp() }); throw httpErr('upload refused', r.status); }
     const a = (await r.json()).attachment;
-    if (!a || typeof a.url !== 'string') { const e = new Error('the relay did not keep the file (too big, or attachments are off)'); e.fatal = true; throw e; }
+    if (!a || typeof a.url !== 'string') {
+      logEvent('image', 'error', 'relay did not keep the file');
+      const e = new Error('the relay did not keep the file (too big, or attachments are off)'); e.fatal = true; throw e;
+    }
     return a;
   }, { maxMs: 180000, onFail });
 }
+// </NET>
 function touch(room) { if (cur === room) paintMsgs(); else { room.unread++; paintRooms(); } }
 const repaint = room => { if (cur === room) paintMsgs(); };
 
@@ -522,8 +930,9 @@ function handleImg(room, m, x) {
   touch(room);
 }
 async function loadImg(room, e) {
+  const t0 = Date.now();
   try {
-    if (Date.now() > e.exp && !(e.fp === V.myFp && localBlobs.has(e.id))) { e.state = 'expired'; return; }
+    if (Date.now() > e.exp && !(e.fp === V.myFp && localBlobs.has(e.id))) { e.state = 'expired'; logEvent('image', 'info', 'image expired before download'); return; }
     let bytes = e.fp === V.myFp ? localBlobs.get(e.id) : null;
     if (!bytes) {
       const parts = []; let total = 0;
@@ -531,12 +940,28 @@ async function loadImg(room, e) {
         const u = e.urls[i];
         if (!fileUrlOk(u, V.vault.server)) throw new Error('image is not on your relay');
         if (e.urls.length > 1) { e.up = `part ${i + 1} of ${e.urls.length}`; e.node = null; repaint(room); }
-        const p = await withRetry(async () => {                  // each part retries on its own
+        const fetchPart = async () => {
           const r = await fx(u, { redirect: 'error', credentials: 'omit', referrerPolicy: 'no-referrer' }, 60000);
           if (r.status === 404 || r.status === 410) { const g = new Error('gone'); g.gone = true; g.fatal = true; throw g; }
           if (!r.ok) throw httpErr('relay returned', r.status);
           if ((+r.headers.get('content-length') || 0) > e.sz + 28) { const g = new Error('size mismatch'); g.fatal = true; throw g; }
           return new Uint8Array(await r.arrayBuffer());
+        };
+        const nativePart = async () => {   // WebView fetch failed: ask the native HTTP stack instead
+          const r = await netGet(u, { binary: true, timeoutMs: 60000 });
+          if (r.status === 404 || r.status === 410) { const g = new Error('gone'); g.gone = true; g.fatal = true; throw g; }
+          if (!r.ok) throw httpErr('relay returned', r.status);
+          const bytes = await r.bytes();
+          if (bytes.length > e.sz + 28) { const g = new Error('size mismatch'); g.fatal = true; throw g; }
+          return bytes;
+        };
+        const p = await withRetry(async () => {                  // each part retries on its own
+          try { return await fetchPart(); }
+          catch (err) {
+            if (!isNativeApp() || (err && err.gone)) throw err;
+            logEvent('image', 'warn', 'WebView fetch failed, retrying download natively');
+            return nativePart();
+          }
         }, { maxMs: 90000 });
         total += p.length;
         if (total > e.sz + 28) throw new Error('size mismatch');
@@ -547,14 +972,26 @@ async function loadImg(room, e) {
     const mime = sniffImage(bytes);
     if (!mime) throw new Error('not a supported image');
     e.bytes = bytes; e.mime = mime; e.objUrl = URL.createObjectURL(new Blob([bytes], { type: mime })); e.state = 'ready';
+    logEvent('image', 'info', 'image downloaded and verified', { ms: Date.now() - t0, native: isNativeApp() });
   } catch (err) {
-    if (err && err.gone) { e.state = 'expired'; return; }
+    if (err && err.gone) { e.state = 'expired'; logEvent('image', 'info', 'image gone on the relay'); return; }
+    logEvent('image', 'warn', 'image failed: ' + ((err && err.message) || err), { native: isNativeApp() });
     const why = { 'size mismatch': 'the file did not match what the sender announced', 'image is not on your relay': 'it points outside your relay, so it was blocked', 'not a supported image': 'it is not a supported image type' };
     e.state = 'failed'; e.reason = why[err && err.message] || 'it could not be verified or decrypted';
   }
   finally { e.up = ''; e.node = null; touch(room); }
 }
 function saveImg(e) {
+  if (isNativeApp()) {
+    // Android WebView does not download blob: URLs via <a download>; save through the plugin instead.
+    const p = vathurNative();
+    if (!p) { toast('Saving is not available'); return; }
+    toast('Saving image…');
+    p.saveImage({ base64: b64(e.bytes), mime: e.mime || 'image/jpeg', filename: `vathur-${e.id}.${EXT[e.mime] || 'img'}` })
+      .then(r => { logEvent('image', 'info', 'saved to Pictures/VATHUR'); toast('Saved to Pictures/VATHUR'); })
+      .catch(err => { logEvent('image', 'error', 'save failed: ' + ((err && err.message) || err)); toast('Could not save the image: ' + sanitize((err && err.message) || err)); });
+    return;
+  }
   const a = h('a', { href: e.objUrl, download: `vathur-${e.id}.${EXT[e.mime] || 'img'}` });
   document.body.append(a); a.click(); a.remove();
 }
@@ -654,20 +1091,24 @@ async function sendImage(file) {
     for (let i = 0; i < parts.length; i++) {                                  // one small part at a time, each with its own retries
       const label = `part ${i + 1} of ${parts.length}`;
       status(label);
+      const t0p = Date.now();
       const a = await putChunk(room, parts[i], () => status(label + ' (weak connection, retrying)'));
+      logEvent('image', 'info', `upload part ${i + 1}/${parts.length} ok (${parts[i].length} bytes)`, { ms: Date.now() - t0p, native: isNativeApp() });
       urls.push(a.url); exp = Math.min(exp, a.expires ? a.expires * 1000 : Date.now() + 3 * 3600000);
     }
+    logEvent('image', 'info', `upload complete (${parts.length} parts)`);
     status('finishing…');
     const done = { k: 'img', id, sz: bytes.length, urls, key, exp };
     await post(room, await sealX(done), 120000, () => status('waiting for a connection…'));
     handleImg(room, me, done);
     toast('Image sent. It stays on the relay for up to 3 hours.');
   } catch (e) {
+    logEvent('image', 'error', 'image send failed: ' + ((e && e.message) || e), { native: isNativeApp() });
     if (id) {
       handleImg(room, { fp: V.myFp, user: V.ident.name, ts: Date.now(), warn: false }, { k: 'imgx', id });
       try { await post(room, await sealX({ k: 'imgx', id }), 30000); } catch { }
     }
-    toast('Image failed: ' + (e.message || e));
+    toast('Image failed: ' + (e.message || e), { label: 'Report problem', onclick: reportDialog });
   } finally { sendingImg = false; const b = $('att'); if (b) b.disabled = false; }
 }
 
@@ -680,7 +1121,12 @@ async function deliver(room, m) {
   try {
     await post(room, m.raw, 10 * 60000, (e, n) => { m.tries = n; repaint(room); });
     m.state = 'sent'; outboxDel(m);
-  } catch (e) { m.state = 'failed'; m.err = e.message || String(e); }
+    logEvent('outbox', 'info', 'message delivered');
+  } catch (e) {
+    m.state = 'failed'; m.err = e.message || String(e);
+    logEvent('outbox', 'error', 'message not sent: ' + m.err, { native: isNativeApp() });
+    toast('Message not sent', { label: 'Report problem', onclick: reportDialog });
+  }
   m.busy = false; repaint(room);
 }
 function queueMsg(room, raw, text, ts) {
@@ -756,8 +1202,8 @@ function inviteDialog(room) {
 }
 async function testRelay(room, out) {
   const base = relayBase(), pub = pubBase(), lines = [];
-  out.style.display = 'block'; out.textContent = 'Testing…';
-  const show = () => { out.textContent = lines.join('\n'); };
+  if (out) { out.style.display = 'block'; out.textContent = 'Testing…'; }
+  const show = () => { if (out) out.textContent = lines.join('\n'); };
   const ms = t0 => Math.round(performance.now() - t0);
   let t0 = performance.now(), reach = false, sent = false, helperOk = true;
   try { const r = await fx(base + '/v1/health', {}, 10000); lines.push(`✓ 1. Read side: reach ${base}: HTTP ${r.status} (${ms(t0)} ms)`); reach = true; }
@@ -768,13 +1214,13 @@ async function testRelay(room, out) {
     try { const r = await fx(pub + '/health', {}, 5000); const j = await r.json(); lines.push(j && j.vathur_helper ? `✓ 2. Publish helper at ${pub} is running (${ms(t0)} ms)` : `✗ 2. ${pub} answered but is not the VATHUR helper`); helperOk = !!(j && j.vathur_helper); }
     catch (e) { helperOk = false; lines.push(`✗ 2. Publish helper at ${pub}: ${e.message}. Start it with: python3 relay.py`); }
     show();
-  } else lines.push('– 2. No publish helper set (posting directly to the relay)');
+  } else lines.push(isNativeApp() ? '– 2. Publish helper: not needed in the app (publishing goes through the native HTTP stack)' : '– 2. No publish helper set (posting directly to the relay)');
   let status = '';
   if (helperOk) {
     const raw = await seal(room, '', V.ident, Date.now(), { k: 'ping' }), nonce = JSON.parse(raw).n;   // a ping every client silently drops
     t0 = performance.now();
     try {
-      const r = await fx(`${pub}/${room.topic}`, { method: 'POST', body: raw }, 15000);
+      const r = await netPost(`${pub}/${room.topic}`, raw, 15000);
       status = String(r.status);
       if (!r.ok) lines.push(`✗ 3. Publish: HTTP ${r.status}`);
       else { sent = await waitAck(room, nonce, 8000); lines.push(sent ? `✓ 3. Publish, and it came back on your live stream (${ms(t0)} ms)` : '✗ 3. Publish accepted, but it never came back on your live stream (stream down?)'); }
@@ -784,9 +1230,13 @@ async function testRelay(room, out) {
   const verdict = !reach ? 'Result: cannot reach the relay. Check your internet/VPN.'
     : sent ? 'Result: all good. Sending should work.'
     : usingHelper() && !helperOk ? 'Result: the publish helper is not running or the address is wrong. Run relay.py and check Settings → Publish helper.'
+    : isNativeApp() && (status === '403' || !status) ? 'Result: reading works but the relay refused the app\'s publish (HTTP 403). ntfy.sh may have changed its rules again — check the ntfy docs ("Publishing from a website") or use your own ntfy server.'
     : !usingHelper() && (status === '403' || !status) ? 'Result: reading works but publishing is blocked. ntfy.sh rejects publishes from web pages since Dec 2026 (docs: "Publishing from a website"). Fix: run relay.py on this device and set Settings → Publish helper to http://127.0.0.1:8787, or use your own ntfy server.'
     : 'Result: sending failed. See the lines above.';
-  out.textContent = lines.join('\n') + '\n\n' + verdict;
+  const full = lines.join('\n') + '\n\n' + verdict;
+  if (out) out.textContent = full;
+  lastRelayTest = { at: Date.now(), lines: lines.slice(), verdict };   // kept (sanitized) for the problem report
+  return { lines: lines.slice(), verdict };
 }
 function relayDialog(room) {
   const server = V.vault.server.replace(/\/+$/, '');
@@ -816,7 +1266,8 @@ function relayDialog(room) {
       h('button', { class: 'primary', onclick: () => copy(room.topic) }, 'Copy topic'),
       h('a', { class: 'btn', href: url, target: '_blank', rel: 'noopener noreferrer' }, 'Open in ntfy'),
       h('button', { onclick: () => copy(curl) }, 'Copy curl'),
-      h('button', { id: 'testbtn', onclick: () => testRelay(room, out) }, 'Test connection')),
+      h('button', { id: 'testbtn', onclick: () => testRelay(room, out) }, 'Test connection'),
+      h('button', { onclick: async () => copy(await buildReport()) }, 'Copy report')),
     out,
     h('label', {}, 'What the relay is holding (latest ' + (rows.length || 0) + ' messages)'),
     ...(rows.length ? checks : [h('div', { class: 'sub' }, 'Nothing received yet. Send a message, then reopen this.')]),
@@ -845,7 +1296,10 @@ function settings() {
   modal(h('div', { class: 'logo' }, 'SETTINGS'),
     h('label', {}, 'Callsign'), name,
     h('label', {}, 'ntfy relay server (https)'), server,
-    h('label', {}, 'Publish helper (needed for ntfy.sh, see README)'), pub,
+    // The APK publishes through the native HTTP stack itself; relay.py is a web-only helper.
+    ...(isNativeApp()
+      ? [h('div', { class: 'note' }, 'Publish helper: not needed in the app — the app talks to the relay directly. (relay.py is only for the web build.)')]
+      : [h('label', {}, 'Publish helper (needed for ntfy.sh, see README)'), pub]),
     h('label', {}, 'Your fingerprint'), h('div', { class: 'fp' }, V.myFp),
     h('div', { class: 'row' },
       h('button', {
@@ -853,21 +1307,24 @@ function settings() {
           const s = server.value.trim();
           if (!/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)/.test(s)) { toast('Server must be https'); return; }
           V.vault.name = name.value.trim() || V.vault.name; V.ident.name = V.vault.name;
-          const p = pub.value.trim().replace(/\/+$/, '');
-          if (p && !/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(p)) { toast('Helper must be http://127.0.0.1:PORT or https'); return; }
-          V.vault.pub = p;
+          if (!isNativeApp()) {
+            const p = pub.value.trim().replace(/\/+$/, '');
+            if (p && !/^https:\/\/|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(p)) { toast('Helper must be http://127.0.0.1:PORT or https'); return; }
+            V.vault.pub = p;
+          }
           const changed = s !== V.vault.server; V.vault.server = s; await persist();
-          if (changed) { rooms.forEach(r => { r.es && r.es.close(); r.online = false; connect(r); }); }
+          if (changed) { logEvent('ui', 'info', 'relay server changed'); rooms.forEach(r => connect(r)); }
           document.querySelector('.ov').remove(); toast('Saved');
         }
       }, 'Save'),
       h('button', { onclick: exportBackup }, 'Export backup'),
-      h('button', { onclick: () => location.reload() }, 'Lock')),
+      h('button', { onclick: () => location.reload() }, 'Lock'),
+      h('button', { onclick: () => { const o = document.querySelector('.ov'); o && o.remove(); reportDialog(); } }, 'Report a problem')),
     h('p', { class: 'sub' }, 'The backup file is encrypted with your passphrase. Without it or a backup, losing this browser data means losing your identity.'));
 }
 async function leave() {
   if (!cur || !confirm(`Leave "${cur.name}" on this device? You can rejoin with the invite code.`)) return;
-  cur.es && cur.es.close();
+  stopStream(cur);
   cur.imgs.forEach(e => e.objUrl && URL.revokeObjectURL(e.objUrl));
   V.vault.rooms = V.vault.rooms.filter(r => r.secret !== cur.secret);
   delete V.vault.pins[cur.topic]; await persist();
@@ -876,7 +1333,33 @@ async function leave() {
 }
 
 // ---------- boot ----------
+// Ring-buffer capture of uncaught problems (messages are sanitized; stacks contain no secrets).
+window.onerror = (msg, src, line, col, err) => {
+  try {
+    const stack = err && err.stack ? ' @ ' + sanitize(err.stack).slice(0, 500) : '';
+    logEvent('ui', 'error', 'uncaught: ' + sanitize(msg) + ' (' + (src || '?') + ':' + line + ':' + col + ')' + stack);
+  } catch { }
+  return false;
+};
+window.addEventListener('unhandledrejection', e => {
+  try {
+    const r = e && e.reason;
+    logEvent('ui', 'error', 'unhandled rejection: ' + sanitize((r && (r.message || r)) || 'unknown'));
+  } catch { }
+});
+// Keep the composer above the on-screen keyboard (the Capacitor Keyboard plugin also
+// resizes the body; this covers the web build and any WebView that uses visualViewport).
+const fitViewport = () => {
+  try {
+    const rootEl = $('root'); if (!rootEl) return;
+    const vv = window.visualViewport;
+    rootEl.style.height = (vv && vv.height < window.innerHeight - 1) ? vv.height + 'px' : '';
+  } catch { }
+};
+if (window.visualViewport) window.visualViewport.addEventListener('resize', fitViewport);
+window.addEventListener('resize', fitViewport);
 (async () => {
+  logEvent('ui', 'info', 'boot (' + (isNativeApp() ? 'android app' : 'web') + ')');
   if (!window.isSecureContext || !crypto || !crypto.subtle)
     return renderFatal('This page needs a secure context. Open it from an https:// address or as a local file.');
   if (!await ed25519Supported())
