@@ -55,7 +55,22 @@ jobs:
         run: npx cap sync android
       - name: Build debug APK
         working-directory: android-app/android
-        run: ./gradlew assembleDebug
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+      - name: Publish Gradle failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "$RUNNER_TEMP/gradle.log" ]; then
+            { echo "<details><summary>Gradle output (tail)</summary>"; echo; echo '```'; tail -n 250 "$RUNNER_TEMP/gradle.log"; echo '```'; echo "</details>"; } > "$RUNNER_TEMP/fail-comment.md"
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              gh pr comment "${{ github.event.pull_request.number }}" --body-file "$RUNNER_TEMP/fail-comment.md" || true
+            fi
+            cat "$RUNNER_TEMP/fail-comment.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
