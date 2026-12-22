@@ -153,8 +153,37 @@ async function epochKey(room, e) {
   }
   return k;
 }
-const aadOf = (topic, e, pub) => enc.encode(`vathur1|${topic}|${e}|${pub}`);
-const sigInput = (topic, m) => enc.encode(`vathur1|${topic}|${m.e}|${m.n}|${m.c}|${m.p}`);
+// ---- algorithm agility ----
+// Every envelope carries an identifier of the cryptographic suite it was sealed with (`a`),
+// so future algorithms (e.g. ML-DSA signatures) can be added without redesigning the
+// envelope: readers dispatch on `a`, and unknown identifiers fail cleanly with 'algorithm'
+// instead of being misinterpreted. Suite identifiers are a registry — never reuse one:
+//   'aesgcm-hkdfsha256-ed25519' — current suite: HKDF-SHA256 per-epoch AES-256-GCM message
+//                                 keys, Ed25519 signatures (the only suite this build runs).
+// Legacy envelopes without `a` are that same suite and stay accepted (backward
+// compatibility); they are verified against the pre-agility AAD/signature strings
+// byte-for-byte. Any future suite MUST also bind its identifier into its KDF info string.
+const ALG_V1 = 'aesgcm-hkdfsha256-ed25519';
+const KNOWN_ALGS = new Set([ALG_V1]);            // dispatch table: add new suites here
+// The algorithm identifier is authenticated: it is part of the signature input and the
+// AES-GCM AAD whenever it is present, so it cannot be stripped or swapped by a relay.
+const aadOf = (topic, e, pub, alg) => enc.encode(`vathur1|${topic}|${e}|${pub}` + (alg === undefined ? '' : `|${alg}`));
+const sigInput = (topic, m) => enc.encode(`vathur1|${topic}|${m.e}|${m.n}|${m.c}|${m.p}` + (m.a === undefined ? '' : `|${m.a}`));
+
+// ---- fixed-size padding ----
+// Every sealed plaintext is space-padded to the first bucket that fits (256 B, 1 KB, 4 KB),
+// or to a multiple of 4 KB beyond that. This hides the exact length far better than the old
+// multiple-of-128 padding: a short chat message is one of only a few observable sizes
+// (256 / 1024 / 4096) instead of ~12 distinct ones. JSON ignores trailing whitespace, so
+// the receiver just parses the padded body.
+const PAD_BUCKETS = [256, 1024, 4096];
+function padBody(s) {
+  const len = enc.encode(s).length;              // bytes, not chars
+  let size = 0;
+  for (const b of PAD_BUCKETS) if (len <= b) { size = b; break; }
+  if (!size) size = Math.ceil(len / 4096) * 4096;   // >4 KB: round up to the next 4 KB multiple
+  return s + ' '.repeat(size - len);             // spaces are 1 byte each, so the result is exactly `size` bytes
+}
 
 // ident = { name, pub (base64 raw Ed25519), signer (CryptoKey) }
 async function seal(room, text, ident, now = Date.now(), extra = null) {
@@ -162,26 +191,28 @@ async function seal(room, text, ident, now = Date.now(), extra = null) {
   const e = Math.floor(now / EPOCH);
   const o = { t: text, u: ident.name, ts: now };
   if (extra) o.x = extra;
-  let body = JSON.stringify(o);
-  body += ' '.repeat((128 - enc.encode(body).length % 128) % 128);   // hide exact length
+  const body = padBody(JSON.stringify(o));        // fixed-size buckets hide the exact length
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await S.encrypt(
-    { name: 'AES-GCM', iv: nonce, additionalData: aadOf(room.topic, e, ident.pub) },
+    { name: 'AES-GCM', iv: nonce, additionalData: aadOf(room.topic, e, ident.pub, ALG_V1) },
     await epochKey(room, e), enc.encode(body)));
-  const m = { v: 1, e, n: b64(nonce), c: b64(ct), p: ident.pub };
+  const m = { v: 1, a: ALG_V1, e, n: b64(nonce), c: b64(ct), p: ident.pub };
   m.s = b64(new Uint8Array(await S.sign('Ed25519', ident.signer, sigInput(room.topic, m))));
   return JSON.stringify(m);
 }
 async function open(room, raw, now = Date.now()) {
   const m = JSON.parse(raw);
   if (m.v !== 1 || !Number.isInteger(m.e)) throw new Error('format');
+  // algorithm agility: `a` (when present) must name a suite this build can actually run;
+  // legacy envelopes carry no `a` and are the current suite (accepted for compatibility).
+  if (m.a !== undefined && (typeof m.a !== 'string' || !KNOWN_ALGS.has(m.a))) throw new Error('algorithm');
   if (Math.abs(m.e - Math.floor(now / EPOCH)) > MAX_EPOCH_DRIFT) throw new Error('stale');
   const pub = unb64(m.p);
   if (pub.length !== 32) throw new Error('pubkey');
   const vk = await S.importKey('raw', pub, { name: 'Ed25519' }, false, ['verify']);
   if (!await S.verify('Ed25519', vk, unb64(m.s), sigInput(room.topic, m))) throw new Error('signature');
   const pt = await S.decrypt(
-    { name: 'AES-GCM', iv: unb64(m.n), additionalData: aadOf(room.topic, m.e, m.p) },
+    { name: 'AES-GCM', iv: unb64(m.n), additionalData: aadOf(room.topic, m.e, m.p, m.a) },
     await epochKey(room, m.e), unb64(m.c));
   const o = JSON.parse(dec.decode(pt));
   if (typeof o.ts !== 'number' || Math.floor(o.ts / EPOCH) !== m.e) throw new Error('epoch mismatch');
