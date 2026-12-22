@@ -98,17 +98,53 @@ async function ed25519Supported() {
   try { await S.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']); return true; }
   catch { return false; }
 }
+// Key-encryption key (P-256 ECDH): each identity publishes this alongside its Ed25519
+// key; group keys are wrapped to it (membership approvals, rekeys). WebCrypto has no
+// X25519/HPKE everywhere yet, so this uses the same standard ECDH+HKDF+AES-GCM
+// composition over P-256 — a drop-in for HPKE base mode when browsers expose it.
+async function newKek() {
+  const kp = await S.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  return { priv: await S.exportKey('jwk', kp.privateKey), pub: b64(new Uint8Array(await S.exportKey('raw', kp.publicKey))) };
+}
 async function newIdentity() {
   const kp = await S.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
   return {
     priv: await S.exportKey('jwk', kp.privateKey),
-    pub: b64(new Uint8Array(await S.exportKey('raw', kp.publicKey)))
+    pub: b64(new Uint8Array(await S.exportKey('raw', kp.publicKey))),
+    kek: await newKek()
   };
 }
 const loadSigner = id => S.importKey('jwk', id.priv, { name: 'Ed25519' }, false, ['sign']);
 async function fingerprint(pubRaw) {
   const h = hex(new Uint8Array(await S.digest('SHA-256', pubRaw)));
   return h.slice(0, 24).match(/.{4}/g).join(' ');
+}
+
+// ---- group-key wrapping (ECIES: ephemeral P-256 ECDH -> HKDF -> AES-256-GCM) ----
+async function hkdfAesKey(shared, info) {
+  const m = await S.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+  return S.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: EMPTY, info }, m, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function wrapKey(kekPubB64, plaintext) {
+  const eph = await S.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const ephRaw = new Uint8Array(await S.exportKey('raw', eph.publicKey));
+  const pub = await S.importKey('raw', unb64(kekPubB64), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const shared = new Uint8Array(await S.deriveBits({ name: 'ECDH', public: pub }, eph.privateKey, 256));
+  const k = await hkdfAesKey(shared, enc.encode('vathur/v1/wrap|' + kekPubB64));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await S.encrypt({ name: 'AES-GCM', iv, additionalData: ephRaw }, k, plaintext));
+  return { e: b64(ephRaw), n: b64(iv), c: b64(ct) };
+}
+async function unwrapKey(kekPrivJwk, w) {
+  // NOTE: WebCrypto refuses an EMPTY usages list on private-key import — ECDH private
+  // keys must be imported with ['deriveBits'] (caught by tests/membership.test.mjs).
+  const priv = await S.importKey('jwk', kekPrivJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  const ephPub = await S.importKey('raw', unb64(w.e), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const shared = new Uint8Array(await S.deriveBits({ name: 'ECDH', public: ephPub }, priv, 256));
+  const x = unb64u(kekPrivJwk.x), y = unb64u(kekPrivJwk.y);          // my public key, reconstructed from the JWK
+  const myRaw = new Uint8Array(65); myRaw[0] = 4; myRaw.set(x, 1); myRaw.set(y, 33);
+  const k = await hkdfAesKey(shared, enc.encode('vathur/v1/wrap|' + b64(myRaw)));
+  return new Uint8Array(await S.decrypt({ name: 'AES-GCM', iv: unb64(w.n), additionalData: unb64(w.e) }, k, unb64(w.c)));
 }
 
 // ---- vault: everything secret, encrypted under a passphrase ----
@@ -144,7 +180,8 @@ async function makeRoom(secret) {
     { name: 'HKDF', hash: 'SHA-256', salt: EMPTY, info: enc.encode('vathur/v1/topic') }, base, 128));
   return { base, topic: 'vathur-' + hex(t), keys: new Map() };
 }
-async function epochKey(room, e) {
+async function epochKey(room, e, me) {
+  if (room.v2) return gkEpochKey(room, me === undefined ? room.mEpoch : me, e);
   let k = room.keys.get(e);
   if (!k) {
     k = await S.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: EMPTY, info: enc.encode('vathur/v1/msg/' + e) },
@@ -167,8 +204,8 @@ const ALG_V1 = 'aesgcm-hkdfsha256-ed25519';
 const KNOWN_ALGS = new Set([ALG_V1]);            // dispatch table: add new suites here
 // The algorithm identifier is authenticated: it is part of the signature input and the
 // AES-GCM AAD whenever it is present, so it cannot be stripped or swapped by a relay.
-const aadOf = (topic, e, pub, alg) => enc.encode(`vathur1|${topic}|${e}|${pub}` + (alg === undefined ? '' : `|${alg}`));
-const sigInput = (topic, m) => enc.encode(`vathur1|${topic}|${m.e}|${m.n}|${m.c}|${m.p}` + (m.a === undefined ? '' : `|${m.a}`));
+const aadOf = (topic, e, pub, alg, me) => enc.encode(`vathur1|${topic}|${e}|${pub}` + (alg === undefined ? '' : `|${alg}`) + (me === undefined ? '' : `|m${me}`));
+const sigInput = (topic, m) => enc.encode(`vathur1|${topic}|${m.e}|${m.n}|${m.c}|${m.p}` + (m.a === undefined ? '' : `|${m.a}`) + (m.me === undefined ? '' : `|${m.me}`));
 
 // ---- fixed-size padding ----
 // Every sealed plaintext is space-padded to the first bucket that fits (256 B, 1 KB, 4 KB),
@@ -192,11 +229,12 @@ async function seal(room, text, ident, now = Date.now(), extra = null) {
   const o = { t: text, u: ident.name, ts: now };
   if (extra) o.x = extra;
   const body = padBody(JSON.stringify(o));        // fixed-size buckets hide the exact length
+  const me = room.v2 ? room.mEpoch : undefined;  // v2 rooms bind the membership epoch
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await S.encrypt(
-    { name: 'AES-GCM', iv: nonce, additionalData: aadOf(room.topic, e, ident.pub, ALG_V1) },
-    await epochKey(room, e), enc.encode(body)));
-  const m = { v: 1, a: ALG_V1, e, n: b64(nonce), c: b64(ct), p: ident.pub };
+    { name: 'AES-GCM', iv: nonce, additionalData: aadOf(room.topic, e, ident.pub, ALG_V1, me) },
+    await epochKey(room, e, me), enc.encode(body)));
+  const m = { v: 1, a: ALG_V1, ...(me === undefined ? {} : { me }), e, n: b64(nonce), c: b64(ct), p: ident.pub };
   m.s = b64(new Uint8Array(await S.sign('Ed25519', ident.signer, sigInput(room.topic, m))));
   return JSON.stringify(m);
 }
@@ -206,14 +244,19 @@ async function open(room, raw, now = Date.now()) {
   // algorithm agility: `a` (when present) must name a suite this build can actually run;
   // legacy envelopes carry no `a` and are the current suite (accepted for compatibility).
   if (m.a !== undefined && (typeof m.a !== 'string' || !KNOWN_ALGS.has(m.a))) throw new Error('algorithm');
+  // membership epoch: v2 rooms require it and can only open epochs whose group key they
+  // hold; v1 rooms never carry it. This is what makes a rekey a real ban.
+  if (room.v2) {
+    if (!Number.isInteger(m.me)) throw new Error('membership');
+  } else if (m.me !== undefined) throw new Error('membership');
   if (Math.abs(m.e - Math.floor(now / EPOCH)) > MAX_EPOCH_DRIFT) throw new Error('stale');
   const pub = unb64(m.p);
   if (pub.length !== 32) throw new Error('pubkey');
   const vk = await S.importKey('raw', pub, { name: 'Ed25519' }, false, ['verify']);
   if (!await S.verify('Ed25519', vk, unb64(m.s), sigInput(room.topic, m))) throw new Error('signature');
   const pt = await S.decrypt(
-    { name: 'AES-GCM', iv: unb64(m.n), additionalData: aadOf(room.topic, m.e, m.p, m.a) },
-    await epochKey(room, m.e), unb64(m.c));
+    { name: 'AES-GCM', iv: unb64(m.n), additionalData: aadOf(room.topic, m.e, m.p, m.a, room.v2 ? m.me : undefined) },
+    await epochKey(room, m.e, room.v2 ? m.me : undefined), unb64(m.c));
   const o = JSON.parse(dec.decode(pt));
   if (typeof o.ts !== 'number' || Math.floor(o.ts / EPOCH) !== m.e) throw new Error('epoch mismatch');
   if (o.ts > now + MAX_FUTURE_MS) throw new Error('from the future');
@@ -275,7 +318,936 @@ function parseInvite(s) {
   return m ? m[0] : null;
 }
 const newSecret = () => b64u(crypto.getRandomValues(new Uint8Array(32)));
+// The gate topic is where join requests are posted. It is derived from the invite but
+// separate from the chat topic: the invite lets you knock, never read.
+async function gateTopic(secret) {
+  // Same vathur-<32hex> shape as room topics — relay.py only forwards that pattern, and
+  // this feature must not change the relay. The HKDF info string ('vathur/v1/gate')
+  // keeps the gate topic independent of the room topic.
+  const raw = unb64u(secret);
+  if (raw.length !== 32) throw new Error('bad room secret');
+  const base = await S.importKey('raw', raw, 'HKDF', false, ['deriveBits']);
+  const t = new Uint8Array(await S.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt: EMPTY, info: enc.encode('vathur/v1/gate') }, base, 128));
+  return 'vathur-' + hex(t);
+}
+// ---- verified-membership rooms (v2): message keys come from a random group key (GK),
+// never from the invite, so a ban can withhold future key material. The membership epoch
+// (roster.mEpoch) is bound into the signature and the AAD of every message.
+function gkFor(room, me) { const g = (room.gks || []).find(x => x.me === me); return g ? g.gk : null; }   // sync on purpose: callers branch on the result
+async function gkEpochKey(room, me, e) {
+  const gk = gkFor(room, me);
+  if (!gk) throw new Error('unknown membership epoch');
+  const base = await S.importKey('raw', unb64u(gk), 'HKDF', false, ['deriveKey']);
+  return S.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: EMPTY, info: enc.encode(`vathur/v2/msg/${me}/${e}`) },
+    base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+const payloadHash = async o => hex(new Uint8Array(await S.digest('SHA-256', enc.encode(JSON.stringify(o)))));
 // </CRYPTO>
+// <MEMBERSHIP>
+// Verified membership for v2 rooms: join requests on a gate topic, approval with
+// out-of-band fingerprint verification, signed hash-chained rosters, and cryptographic
+// bans (a rekey whose group key excludes the banned member). The first half is pure
+// protocol operating on a plain state object {gid,gks,mEpoch,roster,hist,histH,myEd,...}
+// so it can be tested without a DOM; the UI wrappers come last.
+//
+// Trust model: the invite only lets you KNOCK (post a signed join request to the gate
+// topic). Keys arrive exclusively through an approval grant, wrapped to your published
+// key-encryption key. The creation beacon (mv2, signed by the room creator) pins the
+// owner's key for newcomers. A banned member keeps every key they already had — they
+// cannot read anything sealed after the rekey that removed them, and they cannot inject
+// messages into the new membership epoch (no group key, and senders must be rostered).
+// Owner recovery: an offline recovery code (room secret + recovery key + snapshot of
+// the recovery identity) lets a lost device be replaced: the holder queries the room
+// for the current roster (mrecq/mrecr, wrapped to the recovery key), then posts an
+// owner-swap + rekey statement (mrec) signed by the rostered recovery key.
+
+const MEM_PLAIN = new Set(['mv2', 'mgrant', 'mreq', 'mwrap', 'mrecq', 'mrecr', 'mrec', 'gch']); // ride the topic in the clear (signature-only)
+const MEM_SEALED = new Set(['mst', 'mch']);   // envelope x.k values that carry sealed statements (mst) or their parts (mch)
+const MEM_CHUNK = 2000;                                                  // payload bytes per part (leaves room under ntfy's 4 KB)
+
+// ---------- roles ----------
+const roleOf = (roster, ed) => { const m = ((roster && roster.members) || []).find(x => x.ed === ed); return m ? m.role : null; };
+const canApproveRole = r => r === 'owner' || r === 'admin';
+function canBanRole(myR, targetR, isSelf) {
+  if (targetR === 'owner') return false;              // nobody bans the owner — not even the owner
+  if (myR === 'owner') return !isSelf;
+  if (myR === 'admin') return targetR === 'member';   // admins ban plain members only
+  return false;
+}
+const jclone = o => JSON.parse(JSON.stringify(o));
+
+// ---------- statements: {k, gid, p, by, ph, sig} ----------
+const stmtSigInput = (kind, parts) => enc.encode(['vathur1', kind, ...parts].join('|'));
+async function memStmt(kind, gid, payload, signer, byEd) {
+  const ph = await payloadHash(payload);
+  return { k: kind, gid, p: payload, by: byEd, ph, sig: b64(new Uint8Array(await S.sign('Ed25519', signer, stmtSigInput(kind, [gid, byEd, ph])))) };
+}
+async function memVerify(stmt, kind, gid) {
+  if (!stmt || stmt.k !== kind || stmt.gid !== gid) return false;
+  if (!stmt.p || typeof stmt.p !== 'object' || typeof stmt.sig !== 'string' || typeof stmt.by !== 'string') return false;
+  try { if (stmt.ph !== await payloadHash(stmt.p)) return false; } catch { return false; }
+  try {
+    const pub = unb64(stmt.by); if (pub.length !== 32) return false;
+    const vk = await S.importKey('raw', pub, { name: 'Ed25519' }, false, ['verify']);
+    return await S.verify('Ed25519', vk, unb64(stmt.sig), stmtSigInput(stmt.k, [stmt.gid, stmt.by, stmt.ph]));
+  } catch { return false; }
+}
+async function rosterHash(roster) { return payloadHash(roster); }
+async function histPush(state, nr, h) { state.hist.push(nr); state.histH.push(h || await rosterHash(nr)); }
+
+// ---------- rosters ----------
+// Delta rules enforced on every roster transition (verifyTransition):
+//   +1 member   -> approver role (owner/admin), new member is a plain member whose
+//                  `since` equals the new membership epoch (no free history keys)
+//   role change -> owner only; the owner's own role can never be changed this way
+//   owner change -> current owner, or the rostered recovery key (swap only, no adds)
+//   removals are NEVER valid here — they only arrive inside a verified rekey (mrek/mrec)
+async function verifyTransition(state, nr, byEd) {
+  const cur = state.roster;
+  if (!cur || !nr || nr.gid !== cur.gid) return false;
+  if (!Number.isInteger(nr.v) || nr.v !== cur.v + 1 || nr.prev !== await rosterHash(cur)) return false;
+  if (nr.mEpoch !== cur.mEpoch) return false;                             // mros never rekeys
+  if (JSON.stringify(nr.bans) !== JSON.stringify(cur.bans)) return false;  // bans only change in mrek/mrec
+  if (!nr.members.some(m => m.role === 'owner' && m.ed === nr.owner)) return false;
+  const added = nr.members.filter(m => !cur.members.some(b => b.ed === m.ed));
+  const removed = cur.members.filter(m => !nr.members.some(a => a.ed === m.ed));
+  const roleCh = nr.members.filter(m => { const b = cur.members.find(x => x.ed === m.ed); return b && b.role !== m.role; });
+  if (removed.length) return false;
+  for (const m of nr.members) {                                           // existing members are immutable here
+    const b = cur.members.find(x => x.ed === m.ed);
+    if (b && (b.kek !== m.kek || b.name !== m.name || b.since !== m.since)) return false;
+  }
+  const byR = roleOf(cur, byEd);
+  const ownerChanged = nr.owner !== cur.owner;
+  if (ownerChanged) {
+    if (byEd !== cur.owner && byEd !== cur.recovery) return false;
+    if (!nr.members.some(m => m.ed === nr.owner)) return false;
+    if (byEd === cur.recovery) {                                          // recovery: ownership swap, nothing else
+      if (added.length || nr.members.length !== cur.members.length) return false;
+      for (const m of nr.members) {
+        const b = cur.members.find(x => x.ed === m.ed);
+        const want = m.ed === nr.owner ? 'owner' : (b.ed === cur.owner ? 'member' : b.role);
+        if (m.role !== want) return false;
+      }
+      return true;
+    }
+  }
+  if (added.length) {
+    if (added.length !== 1 || roleCh.length || ownerChanged) return false;  // approvals add exactly one member
+    if (added[0].role !== 'member') return false;
+    if (added[0].since !== nr.mEpoch) return false;                       // joins start at the current epoch
+    return canApproveRole(byR);
+  }
+  // owner hands over to an existing member: exactly two role changes (target -> owner,
+  // old owner -> something lower), signed by the current owner
+  if (roleCh.length === 2 && ownerChanged && byEd === cur.owner &&
+      roleCh.some(m => m.ed === nr.owner && m.role === 'owner') &&
+      roleCh.some(m => m.ed === cur.owner && m.role !== 'owner') &&
+      nr.members.some(m => m.ed === nr.owner && m.role === 'owner')) {
+    return true;
+  }
+  if (roleCh.length === 1 && !ownerChanged && byR === 'owner') {
+    const m = roleCh[0]; const b = cur.members.find(x => x.ed === m.ed);
+    return b.role !== 'owner' && (m.role === 'member' || m.role === 'admin');   // owner promotes/demotes admins
+  }
+  return false;                                                           // no-op and half-changed transitions
+}
+// The ban delta that a rekey's roster must satisfy (checked by every remaining member
+// after unwrapping their own copy): exactly one removal, membership epoch +1, bans grew
+// by exactly that key, everything else untouched, and the rekeyer was allowed to do it.
+async function verifyBanDelta(cur, nr, byEd) {
+  if (!cur || !nr || nr.gid !== cur.gid) return false;
+  if (!Number.isInteger(nr.v) || nr.v !== cur.v + 1 || nr.prev !== await rosterHash(cur)) return false;
+  if (nr.mEpoch !== cur.mEpoch + 1 || nr.owner !== cur.owner) return false;
+  const removed = cur.members.filter(m => !nr.members.some(a => a.ed === m.ed));
+  const added = nr.members.filter(m => !cur.members.some(b => b.ed === m.ed));
+  if (added.length || removed.length !== 1) return false;
+  const roleCh = nr.members.filter(m => { const b = cur.members.find(x => x.ed === m.ed); return b && b.role !== m.role; });
+  if (roleCh.length) return false;
+  for (const m of nr.members) {
+    const b = cur.members.find(x => x.ed === m.ed);
+    if (b && (b.kek !== m.kek || b.name !== m.name || b.since !== m.since)) return false;
+  }
+  if (!nr.bans.some(b => b.ed === removed[0].ed)) return false;
+  if (cur.bans.some(b => !nr.bans.some(x => x.ed === b.ed && x.ts === b.ts))) return false;
+  if (nr.bans.length !== cur.bans.length + 1) return false;
+  return canBanRole(roleOf(cur, byEd), removed[0].role, removed[0].ed === byEd);
+}
+// Owner recovery delta: the recovery key swaps in a new owner, removes the lost owner
+// from the roster, bans them and bumps the membership epoch (rekey) — in one statement.
+async function verifyRecoveryDelta(cur, nr, byEd) {
+  if (!cur || !nr || byEd !== cur.recovery || nr.recovery !== cur.recovery) return false;
+  if (nr.gid !== cur.gid || !Number.isInteger(nr.v) || nr.v !== cur.v + 1 || nr.prev !== await rosterHash(cur)) return false;
+  if (nr.mEpoch !== cur.mEpoch + 1 || nr.owner === cur.owner) return false;
+  const removed = cur.members.filter(m => !nr.members.some(a => a.ed === m.ed));
+  const added = nr.members.filter(m => !cur.members.some(b => b.ed === m.ed));
+  if (removed.length !== 1 || removed[0].ed !== cur.owner) return false;
+  if (added.length !== 1 || added[0].ed !== nr.owner || added[0].role !== 'owner' || added[0].since !== nr.mEpoch) return false;
+  const roleCh = nr.members.filter(m => { const b = cur.members.find(x => x.ed === m.ed); return b && b.role !== m.role; });
+  if (roleCh.length) return false;
+  for (const m of nr.members) {
+    const b = cur.members.find(x => x.ed === m.ed);
+    if (b && (b.kek !== m.kek || b.name !== m.name || b.since !== m.since)) return false;
+  }
+  if (!nr.bans.some(b => b.ed === cur.owner)) return false;
+  if (cur.bans.some(b => !nr.bans.some(x => x.ed === b.ed && x.ts === b.ts))) return false;
+  if (nr.bans.length !== cur.bans.length + 1) return false;
+  return true;
+}
+
+// ---------- join requests (gate topic) ----------
+async function buildGjoin(state, ident) {
+  // NOTE: no callsign in the payload — the gate topic is readable by the relay, and a
+  // join request must not leak who is asking. Identification happens out-of-band via
+  // the fingerprint (and via the message the requester sends after approval).
+  const payload = {
+    name: '', ed: ident.pub, kek: ident.kek.pub,
+    ts: Date.now(), nonce: b64u(crypto.getRandomValues(new Uint8Array(12)))
+  };
+  return memStmt('gjoin', state.gid, payload, ident.signer, ident.pub);
+}
+async function verifyGjoin(state, stmt) {
+  if (!await memVerify(stmt, 'gjoin', state.gid)) return false;
+  const p = stmt.p;
+  if (stmt.by !== p.ed || typeof p.name !== 'string' || !Number.isInteger(p.ts) || typeof p.nonce !== 'string') return false;
+  try { if (unb64(p.ed).length !== 32 || unb64(p.kek).length !== 65) return false; } catch { return false; }
+  if (state.roster) {
+    if (state.roster.bans.some(b => b.ed === p.ed)) return false;
+    if (roleOf(state.roster, p.ed)) return false;
+  }
+  return true;
+}
+
+// ---------- group-key wrapping payload ----------
+// Everything a member needs to catch up: the group keys they are entitled to (from their
+// join epoch onward) and the roster chain from the roster that admitted them.
+async function wrapInner(state, forEd) {
+  const m = state.roster.members.find(x => x.ed === forEd);
+  const floor = m ? m.since : 0;
+  const joinIdx = state.hist.findIndex(r => r.members.some(x => x.ed === forEd));
+  const rosters = joinIdx >= 0 ? state.hist.slice(joinIdx) : [];
+  const gks = (state.gks || []).filter(g => g.me >= floor);
+  return { gid: state.gid, gks, rosters, mEpoch: state.mEpoch };
+}
+async function applyWrap(state, inner, opts) {
+  if (!inner || inner.gid !== state.gid || !Array.isArray(inner.rosters) || !inner.rosters.length) return false;
+  if (!Array.isArray(inner.gks)) return false;
+  const pl = [];
+  for (const nr of inner.rosters) pl.push({ nr, h: await rosterHash(nr) });
+  for (let i = 1; i < pl.length; i++)                                      // payload must chain internally
+    if (pl[i].nr.v !== pl[i - 1].nr.v + 1 || pl[i].nr.prev !== pl[i - 1].h) return false;
+  if (inner.mEpoch !== undefined && inner.mEpoch !== pl[pl.length - 1].nr.mEpoch) return false;
+  let start = pl.findIndex(x => !state.hist.some((hh, j) => hh.v === x.nr.v && state.histH[j] === x.h));
+  if (start === -1) start = pl.length;                                     // everything already known
+  if (start === 0 && pl.length) {
+    if (state.hist.length) {
+      const tail = state.hist.length - 1;
+      if (pl[0].nr.prev !== state.histH[tail] || pl[0].nr.v !== state.hist[tail].v + 1) return false;
+    } else if (!(opts && opts.anchor)) {
+      return false;                                                        // no known history and not an anchor
+    }
+  } else if (start > 0 && start < pl.length) {
+    const prev = pl[start - 1];
+    if (!state.hist.some((hh, j) => hh.v === prev.nr.v && state.histH[j] === prev.h)) return false;
+    if (pl[start].nr.prev !== prev.h || pl[start].nr.v !== prev.nr.v + 1) return false;
+  }
+  for (let i = start; i < pl.length; i++) await histPush(state, pl[i].nr, pl[i].h);
+  if (start < pl.length) { state.roster = pl[pl.length - 1].nr; state.mEpoch = state.roster.mEpoch; }
+  const mine = state.roster ? state.roster.members.find(x => x.ed === state.myEd) : null;
+  const floor = mine ? mine.since : 0;
+  for (const g of inner.gks) {
+    if (!Number.isInteger(g.me) || typeof g.gk !== 'string') continue;
+    if (g.me < floor) continue;                                            // never accept keys from before I joined
+    if (!gkFor(state, g.me)) state.gks.push({ me: g.me, gk: g.gk });
+  }
+  if (state.roster) state.mEpoch = state.roster.mEpoch;
+  state.keysMissing = false;
+  return true;
+}
+
+// ---------- approvals (owner/admin) ----------
+async function buildApproval(state, req, ident, signer) {
+  const nr = jclone(state.roster);
+  nr.v = nr.v + 1;
+  nr.prev = await rosterHash(state.roster);
+  nr.ts = Date.now();
+  nr.members.push({ role: 'member', ed: req.ed, kek: req.kek, name: String(req.name).slice(0, 32), since: nr.mEpoch, ts: Date.now() });
+  const inner = { gid: state.gid, gks: (state.gks || []).filter(g => g.me >= nr.mEpoch), rosters: [nr], mEpoch: nr.mEpoch };
+  const w = await wrapKey(req.kek, enc.encode(JSON.stringify(inner)));
+  const grant = await memStmt('mgrant', state.gid, { to: req.ed, rv: nr.v, w }, signer, ident.pub);
+  const ros = await memStmt('mros', state.gid, { nr }, signer, ident.pub);
+  return { nr, grant, ros };
+}
+async function applyRos(state, stmt) {
+  if (!await memVerify(stmt, 'mros', state.gid)) return false;
+  const nr = stmt.p && stmt.p.nr;
+  if (!nr || !Number.isInteger(nr.v) || nr.v <= (state.roster ? state.roster.v : -1)) return false;
+  if (!await verifyTransition(state, nr, stmt.by)) return false;
+  await histPush(state, nr);
+  state.roster = nr; state.mEpoch = nr.mEpoch;
+  return true;
+}
+async function applyGrant(state, stmt, ident) {
+  const why = m => { if (typeof logEvent === 'function') logEvent('crypto', 'warn', 'grant rejected: ' + m); return false; };   // surfaced by the Report tool (logEvent is app-scope, absent in test extraction)
+  if (!await memVerify(stmt, 'mgrant', state.gid)) return why('signature or gid mismatch');
+  const p = stmt.p;
+  if (p.to !== state.myEd || !Number.isInteger(p.rv)) return why(`not addressed to us or bad version (to=${String(p.to).slice(0, 10)} me=${String(state.myEd).slice(0, 10)} rv=${p.rv})`);
+  let inner; try { inner = JSON.parse(dec.decode(await unwrapKey(ident.kek.priv, p.w))); } catch { return why('could not unwrap with our key'); }
+  if (!inner || inner.gid !== state.gid || !Array.isArray(inner.rosters) || !inner.rosters.length) return why('payload invalid');
+  const nr = inner.rosters[inner.rosters.length - 1];
+  if (nr.v !== p.rv) return why('signed version does not match the wrap');   // the signed version must match the wrap
+  if (!state.hist.length) {                                                // first grant = the trust anchor
+    if (!canApproveRole(roleOf(nr, stmt.by))) return why('granter is not an approver');
+    const mine = nr.members.find(x => x.ed === state.myEd);
+    if (!mine || mine.since !== nr.mEpoch) return why('not on the granted roster at its epoch');
+    if (state.beacon && nr.owner !== state.beacon) return why('owner disagrees with the creation beacon');
+  } else {
+    if (!canApproveRole(roleOf(state.roster, stmt.by))) return why('granter is not an approver');
+    if (p.rv <= state.roster.v) return why('stale version (already have it)');
+  }
+  return applyWrap(state, inner, { anchor: !state.hist.length });
+}
+
+// ---------- rekeys / bans ----------
+async function buildRekey(state, targetEd, ident, signer) {
+  const cur = state.roster;
+  const target = cur.members.find(m => m.ed === targetEd);
+  if (!target) return null;
+  if (!canBanRole(roleOf(cur, ident.pub), target.role, targetEd === ident.pub)) return null;
+  const nr = jclone(cur);
+  nr.v = nr.v + 1;
+  nr.prev = await rosterHash(cur);
+  nr.ts = Date.now();
+  nr.mEpoch = cur.mEpoch + 1;
+  nr.members = nr.members.filter(m => m.ed !== targetEd);
+  nr.bans = [...cur.bans, { ed: targetEd, ts: Date.now(), by: ident.pub }];
+  const gkNew = b64u(crypto.getRandomValues(new Uint8Array(32)));
+  const gksAll = [...state.gks, { me: nr.mEpoch, gk: gkNew }];
+  const wraps = [];
+  for (const m of nr.members) {
+    if (m.ed === ident.pub) continue;                                     // the rekeyer applies their own copy locally
+    const inner = { gid: state.gid, gks: gksAll.filter(g => g.me >= m.since), rosters: [nr], mEpoch: nr.mEpoch };
+    wraps.push({ p: m.ed, w: await wrapKey(m.kek, enc.encode(JSON.stringify(inner))) });
+  }
+  const rekey = await memStmt('mrek', state.gid, { v: nr.v, mEpoch: nr.mEpoch, wraps }, signer, ident.pub);
+  return { nr, gkNew, rekey };
+}
+async function applyRekeyLocal(state, res) {
+  if (!res || !res.nr) return false;
+  await histPush(state, res.nr);
+  state.roster = res.nr; state.mEpoch = res.nr.mEpoch;
+  if (!gkFor(state, res.nr.mEpoch)) state.gks.push({ me: res.nr.mEpoch, gk: res.gkNew });
+  state.keysMissing = false;
+  return true;
+}
+// A rekey statement, as seen by a remaining member: verify the rekeyer's right to remove
+// the target (from the roster inside their own unwrap), then apply. If there is no wrap
+// addressed to me, the rekey removed me.
+async function applyRekeyStmt(state, stmt, ident) {
+  if (!await memVerify(stmt, 'mrek', state.gid)) return { ok: false };
+  const p = stmt.p;
+  if (!Number.isInteger(p.v) || !Number.isInteger(p.mEpoch) || !Array.isArray(p.wraps)) return { ok: false };
+  if (state.roster && p.v <= state.roster.v) return { ok: false, stale: true };
+  if (!canApproveRole(roleOf(state.roster, stmt.by))) return { ok: false };
+  const mine = p.wraps.find(w => w && w.p === state.myEd);
+  if (!mine) return { ok: false, banned: true };                           // no key for me = I was removed
+  let inner; try { inner = JSON.parse(dec.decode(await unwrapKey(ident.kek.priv, mine.w))); } catch { return { ok: false }; }
+  if (!inner || inner.gid !== state.gid) return { ok: false };
+  const nr = inner.rosters[inner.rosters.length - 1];
+  if (nr.v !== p.v || nr.mEpoch !== p.mEpoch) return { ok: false };        // signed statement binds the wrap's contents
+  if (!await verifyBanDelta(state.roster, nr, stmt.by)) return { ok: false };
+  const ok = await applyWrap(state, inner, {});
+  return { ok, banned: false };
+}
+// Opportunistic re-wrap: any current member answers a key request with a fresh wrap of
+// everything the requester is entitled to (relay retention may have purged the rekey).
+async function buildMwrap(state, forEd, ident, signer) {
+  const target = state.roster.members.find(m => m.ed === forEd);
+  if (!target) return null;
+  const inner = await wrapInner(state, forEd);
+  const w = await wrapKey(target.kek, enc.encode(JSON.stringify(inner)));
+  return memStmt('mwrap', state.gid, { to: forEd, w }, signer, ident.pub);
+}
+async function applyMwrap(state, stmt, ident) {
+  if (!await memVerify(stmt, 'mwrap', state.gid)) return false;
+  const p = stmt.p;
+  if (p.to !== state.myEd) return false;
+  let inner; try { inner = JSON.parse(dec.decode(await unwrapKey(ident.kek.priv, p.w))); } catch { return false; }
+  if (!inner || inner.gid !== state.gid) return false;
+  if (!state.hist.length) {                                                // a wrap can also anchor a stranded joiner
+    const nr = inner.rosters[inner.rosters.length - 1];
+    if (state.beacon && nr.owner !== state.beacon) return false;
+    if (!roleOf(nr, stmt.by)) return false;                                // must come from a rostered member
+    if (!nr.members.some(x => x.ed === state.myEd)) return false;
+    return applyWrap(state, inner, { anchor: true });
+  }
+  if (!roleOf(state.roster, stmt.by)) return false;
+  return applyWrap(state, inner, {});
+}
+
+// ---------- owner recovery (offline code -> new device) ----------
+// Recovery code = VATHURR1: base64url({g: gid, s: room secret, r: recovery private JWK,
+// k: recovery KEK}) — exported by the owner, stored offline. It never travels with the
+// vault backup, so a stolen device + stolen backup still cannot transfer ownership.
+function recoveryCode(state) {
+  if (!state.rec || !state.rec.priv) return null;
+  return 'VATHURR1:' + b64u(enc.encode(JSON.stringify({ g: state.gid, s: state.secret, r: state.rec.priv, k: state.rec.kek })));
+}
+function parseRecovery(code) {
+  const m = String(code).trim().match(/^VATHURR1:([A-Za-z0-9_-]+)$/);
+  if (!m) return null;
+  try {
+    const b = JSON.parse(dec.decode(unb64u(m[1])));
+    if (!b || typeof b.g !== 'string' || typeof b.s !== 'string' || !b.r || !b.k || typeof b.r.d !== 'string') return null;
+    if (!/^[A-Za-z0-9_-]{43}$/.test(b.s)) return null;
+    return b;
+  } catch { return null; }
+}
+const recPubOf = jwk => b64(unb64u(jwk.x));                                // Ed25519 JWK x -> raw public key (std b64)
+async function buildRecovery(state, newIdent, rec, recPub) {
+  const cur = state.roster;
+  if (!cur || cur.recovery !== recPub) return null;
+  const signer = await S.importKey('jwk', rec, { name: 'Ed25519' }, false, ['sign']);
+  const nr = jclone(cur);
+  nr.v = nr.v + 1;
+  nr.prev = await rosterHash(cur);
+  nr.ts = Date.now();
+  nr.mEpoch = cur.mEpoch + 1;
+  const oldOwner = cur.owner;
+  nr.members = nr.members.filter(m => m.ed !== oldOwner);
+  nr.bans = [...cur.bans, { ed: oldOwner, ts: Date.now(), by: recPub }];
+  nr.owner = newIdent.pub;
+  nr.members.push({ role: 'owner', ed: newIdent.pub, kek: newIdent.kek.pub, name: String(newIdent.name).slice(0, 32), since: nr.mEpoch, ts: Date.now() });
+  const gkNew = b64u(crypto.getRandomValues(new Uint8Array(32)));
+  const gksAll = [...state.gks, { me: nr.mEpoch, gk: gkNew }];
+  const wraps = [];
+  for (const m of nr.members) {
+    const inner = { gid: state.gid, gks: gksAll.filter(g => g.me >= m.since), rosters: [nr], mEpoch: nr.mEpoch };
+    wraps.push({ p: m.ed, w: await wrapKey(m.kek, enc.encode(JSON.stringify(inner))) });
+  }
+  const stmt = await memStmt('mrec', state.gid, { v: nr.v, mEpoch: nr.mEpoch, wraps, nr }, signer, recPub);
+  return { nr, gkNew, stmt };
+}
+async function applyMrec(state, stmt, ident) {
+  if (!await memVerify(stmt, 'mrec', state.gid)) return false;
+  const p = stmt.p;
+  if (!p || !p.nr || !Number.isInteger(p.v) || p.nr.v !== p.v || !Array.isArray(p.wraps)) return false;
+  if (state.roster && p.v <= state.roster.v) return false;
+  const mine = p.wraps.find(w => w && w.p === state.myEd);
+  if (!mine) return false;
+  let inner; try { inner = JSON.parse(dec.decode(await unwrapKey(ident.kek.priv, mine.w))); } catch { return false; }
+  if (!inner || inner.gid !== state.gid) return false;
+  if (state.hist.length) {                                                 // anyone with the roster verifies fully
+    if (!await verifyRecoveryDelta(state.roster, p.nr, stmt.by)) return false;
+    if (inner.rosters[inner.rosters.length - 1].v !== p.v) return false;
+    return applyWrap(state, inner, {});
+  }
+  // Recovery holder right after mrecr: they hold the pre-recovery roster but are not on
+  // it — verifyRecoveryDelta works from the roster alone, so full checks still apply.
+  // (Without any roster: only a bundle holder gets here, see doRecover — not reachable
+  // through normal streams because mrecr always precedes mrec for them.)
+  if (!state.roster) return false;
+  return false;
+}
+
+// ---------- statement dispatch (pure: returns hints, never touches the DOM) ----------
+async function memDispatchPlain(state, stmt, ident) {
+  if (!stmt || typeof stmt.k !== 'string') return null;
+  if (state.gid && stmt.gid !== state.gid) return null;
+  switch (stmt.k) {
+    case 'mv2': {
+      if (!state.gid) state.gid = stmt.gid;                  // a joiner's first contact: adopt the signed gid
+      if (!await memVerify(stmt, 'mv2', state.gid)) return null;
+      if (typeof stmt.p.owner !== 'string') return null;
+      if (state.beacon && state.beacon !== stmt.p.owner) return { conflict: true };
+      const first = !state.beacon;
+      state.beacon = stmt.p.owner; state.v2 = true;
+      return { beacon: first };
+    }
+    case 'mgrant': { const ok = await applyGrant(state, stmt, ident); return ok ? { granted: true } : null; }
+    case 'mwrap': { const ok = await applyMwrap(state, stmt, ident); return ok ? { rewrapped: true } : null; }
+    case 'mreq': {
+      if (!await memVerify(stmt, 'mreq', state.gid)) return null;
+      const p = stmt.p;
+      if (!p || typeof p.p !== 'string' || p.p !== stmt.by) return null;
+      if (state.roster && roleOf(state.roster, state.myEd) && p.p !== state.myEd) return { wantWrap: p.p };
+      return null;
+    }
+    case 'mrecq': {
+      if (!await memVerify(stmt, 'mrecq', state.gid)) return null;
+      const p = stmt.p;
+      if (!p || typeof p.kek !== 'string' || typeof p.ts !== 'number') return null;
+      if (state.roster && roleOf(state.roster, state.myEd)) return { wantRecWrap: { to: stmt.by, kek: p.kek, ts: p.ts } };
+      return null;
+    }
+    case 'mrecr': {
+      if (!state.rec || !await memVerify(stmt, 'mrecr', state.gid)) return null;
+      const p = stmt.p;
+      if (!p || p.to !== state.rec.pub) return null;
+      let inner; try { inner = JSON.parse(dec.decode(await unwrapKey(state.rec.kek.priv, p.w))); } catch { return null; }
+      if (!inner || inner.gid !== state.gid || !Array.isArray(inner.rosters) || !inner.rosters.length) return null;
+      if (!roleOf(inner.rosters[inner.rosters.length - 1], stmt.by)) return null;
+      const ok = await applyWrap(state, inner, { anchor: !state.hist.length });
+      return ok ? { recRoster: true } : null;
+    }
+    case 'mrec': { const ok = await applyMrec(state, stmt, ident); return ok ? { recovered: true } : null; }
+    default: return null;
+  }
+}
+async function memDispatchSealed(state, stmt, ident) {
+  if (!stmt || typeof stmt.k !== 'string' || stmt.gid !== state.gid) return null;
+  switch (stmt.k) {
+    case 'mros': return (await applyRos(state, stmt)) ? { roster: true } : null;
+    case 'mrek': {
+      const r = await applyRekeyStmt(state, stmt, ident);
+      if (r.banned) { state.banned = true; return { banned: true }; }
+      if (r.stale) return null;
+      return r.ok ? { rekeyed: true } : null;
+    }
+    default: return null;
+  }
+}
+// Statement transport: big statements are split across sealed (mch) or clear (gch) parts.
+async function postStatement(room, stmt, sealed, topic) {
+  const json = JSON.stringify(stmt);
+  const bytes = enc.encode(json);
+  if (bytes.length <= MEM_CHUNK) {
+    const body = sealed ? await seal(room, '', V.ident, Date.now(), { k: 'mst', d: json }) : json;
+    await post(room, body, 120000, null, topic);
+    return;
+  }
+  const id = b64u(crypto.getRandomValues(new Uint8Array(6)));
+  const n = Math.ceil(bytes.length / MEM_CHUNK);
+  for (let i = 0; i < n; i++) {
+    const d = b64(bytes.slice(i * MEM_CHUNK, (i + 1) * MEM_CHUNK));
+    const body = sealed
+      ? await seal(room, '', V.ident, Date.now(), { k: 'mch', id, i, n, d })
+      : JSON.stringify({ k: 'gch', gid: stmt.gid, id, i, n, d });
+    await post(room, body, 120000, null, topic);
+  }
+}
+function memChunkAdd(room, part, sealed) {
+  room.mch = room.mch || new Map();
+  const key = (sealed ? 's:' : 'p:') + part.id;
+  let e = room.mch.get(key);
+  if (!e) { e = { n: part.n, parts: new Map(), t: Date.now() }; room.mch.set(key, e); }
+  if (!Number.isInteger(part.i) || !Number.isInteger(part.n) || typeof part.d !== 'string') return null;
+  try { e.parts.set(part.i, unb64(part.d)); } catch { return null; }
+  if (e.parts.size !== e.n) return null;
+  const total = [...e.parts.keys()].reduce((a, i) => a + e.parts.get(i).length, 0);
+  const out = new Uint8Array(total); let off = 0;
+  for (let i = 0; i < e.n; i++) { const b = e.parts.get(i); if (!b) return null; out.set(b, off); off += b.length; }
+  room.mch.delete(key);
+  try { return { stmt: JSON.parse(dec.decode(out)), sealed }; } catch { return null; }
+}
+
+// <MEMBERSHIP-UI>
+// ---------- gate listener (owner/admin side) ----------
+async function ensureGate(room) {
+  if (!room.v2 || room.gate) return;
+  try { room.gate = await gateTopic(room.secret); } catch { return; }
+  if (room.vaultR) room.vaultR.gate = room.gate;
+}
+function connectGate(room) {
+  if (!room.v2 || room.gateEs || !room.gate || !room.roster) return;       // only rostered clients review requests
+  let es;
+  try { es = new EventSource(`${relayBase()}/${room.gate}?since=12h`); } catch { return; }
+  room.gateEs = es;
+  es.onopen = () => {
+    room.gateErrs = 0;
+    if (room.roster.owner === room.myEd && !room.beaconPosted) postBeacon(room);   // (re)assert the creation beacon
+  };
+  es.onerror = () => {
+    if (room.gateEs !== es) return;
+    // readyState CONNECTING (0) means the browser is already retrying a dropped stream
+    // (streams end all the time — relays/proxies close them) — leave it alone. Only a
+    // hard close (2, e.g. HTTP 429/404) gets a gentle backoff instead of a retry storm.
+    if (es.readyState === 0) return;
+    try { es.close(); } catch { }
+    room.gateEs = null;
+    const d = Math.min(15000 * Math.pow(2, room.gateErrs || 0), 120000);
+    room.gateErrs = (room.gateErrs || 0) + 1;
+    clearTimeout(room.gateTimer);
+    room.gateTimer = setTimeout(() => { if (room.v2 && !room.gateEs) connectGate(room); }, d);
+  };
+  es.onmessage = ev => {
+    let o; try { o = JSON.parse(ev.data); } catch { return; }
+    if (o.event !== 'message' || typeof o.message !== 'string') return;
+    let s; try { s = JSON.parse(o.message); } catch { return; }
+    if (s && s.k === 'gjoin') handleGateJoin(room, s);
+  };
+}
+function stopGate(room) {
+  clearTimeout(room.gateTimer); room.gateTimer = null;
+  if (room.gateEs) { try { room.gateEs.close(); } catch { } room.gateEs = null; }
+}
+async function handleGateJoin(room, stmt) {
+  if (!await verifyGjoin(room, stmt)) return;
+  if (room.seenG && room.seenG.has(stmt.ph)) return;
+  (room.seenG = room.seenG || new Set()).add(stmt.ph);
+  const p = stmt.p;
+  room.pending = (room.pending || []).filter(x => x.p.ed !== p.ed);         // freshest request per applicant
+  room.pending.push(stmt);
+  if (room.vaultR) { room.vaultR.pending = room.pending; persist(); }
+  logEvent('ui', 'info', 'join request received (roster v' + (room.roster ? room.roster.v : '?') + ')');
+  if (cur === room) toast('Join request received — open Members to review it');
+  membersDialogIfOpen(room);
+}
+async function postBeacon(room) {
+  try {
+    const stmt = await memStmt('mv2', room.gid, { owner: room.myEd, ts: Date.now() }, V.ident.signer, room.myEd);
+    await postStatement(room, stmt, false);
+    room.beaconPosted = true;
+    logEvent('ui', 'info', 'room beacon posted');
+  } catch (e) { logEvent('ui', 'warn', 'beacon publish failed: ' + ((e && e.message) || e)); }
+}
+async function postGjoin(room) {
+  if (!room.gid) return;
+  await ensureGate(room);
+  room.lastJoinPost = Date.now();
+  room.joinState = 'pending';                        // optimistic: show the banner while the post is in flight
+  if (room.vaultR) room.vaultR.joinState = 'pending';
+  if (cur === room) paintMsgs();
+  try {
+    const stmt = await buildGjoin(room, { name: V.ident.name, pub: room.myEd, kek: V.ident.kek, signer: V.ident.signer });
+    await postStatement(room, stmt, false, room.gate);                     // posted to the GATE topic
+    persist();
+    logEvent('ui', 'info', 'join request posted');
+  } catch (e) { logEvent('ui', 'warn', 'join request failed: ' + ((e && e.message) || e)); }
+}
+function maybeResendJoin(room) {
+  if (room.joinState !== 'pending') return;
+  if (room.lastJoinPost && Date.now() - room.lastJoinPost < 60000) return;
+  postGjoin(room);
+}
+async function signalKeysMissing(room) {
+  if (room.keysMissing) return;
+  room.keysMissing = true;
+  logEvent('crypto', 'warn', 'group key for a newer membership epoch missing; requesting it');
+  if (cur === room) { toast('Newer messages are locked — asking a member for the key'); paintMsgs(); }
+  try {
+    room.lastKeyReq = Date.now();
+    const stmt = await memStmt('mreq', room.gid, { p: room.myEd, ts: Date.now() }, V.ident.signer, room.myEd);
+    await postStatement(room, stmt, false);
+    logEvent('crypto', 'info', 'key request posted');
+  } catch { }
+}
+async function respondKeyRequest(room, forEd) {
+  if (room.lastResp && room.lastResp[forEd] && Date.now() - room.lastResp[forEd] < 60000) return;
+  (room.lastResp = room.lastResp || {})[forEd] = Date.now();
+  try {
+    const stmt = await buildMwrap(room, forEd, { name: V.ident.name, pub: room.myEd, kek: V.ident.kek, signer: V.ident.signer });
+    if (stmt) { await postStatement(room, stmt, false); logEvent('crypto', 'info', 're-wrapped the group key for a returning member'); }
+  } catch (e) { logEvent('crypto', 'warn', 'key re-wrap failed: ' + ((e && e.message) || e)); }
+}
+async function respondRecQuery(room, to, kek) {
+  if (room.lastResp && room.lastResp['r:' + to] && Date.now() - room.lastResp['r:' + to] < 60000) return;
+  (room.lastResp = room.lastResp || {})['r:' + to] = Date.now();
+  try {
+    const inner = { gid: room.gid, gks: [], rosters: [room.roster], mEpoch: room.mEpoch };
+    const w = await wrapKey(kek, enc.encode(JSON.stringify(inner)));
+    const stmt = await memStmt('mrecr', room.gid, { to, w }, V.ident.signer, room.myEd);
+    await postStatement(room, stmt, false);
+    logEvent('crypto', 'info', 'sent the roster to an owner-recovery request');
+  } catch (e) { logEvent('crypto', 'warn', 'recovery roster reply failed: ' + ((e && e.message) || e)); }
+}
+// Route one clear (unsealed) membership statement. The beacon (mv2) is the only kind a
+// not-yet-v2 room accepts — it is what tells a joiner the room is on v2 at all.
+async function handleMemPlain(room, stmt) {
+  if (!stmt || (!room.v2 && stmt.k !== 'mv2')) return;
+  if (stmt.k === 'gch') { const done = memChunkAdd(room, stmt, false); if (done) await handleMemPlain(room, done.stmt); return; }
+  const r = await memDispatchPlain(room, stmt, { pub: room.myEd, kek: V.ident.kek });
+  if (!r) return;
+  if (r.granted || r.rewrapped || r.recovered) await flushDeferred(room);   // keys arrived: retry stashed ciphertext
+  if (r.beacon) {
+    if (room.vaultR) { room.vaultR.beacon = room.beacon; room.vaultR.v2 = true; room.vaultR.gid = room.gid; persist(); }
+    logEvent('ui', 'info', 'room is on verified membership (beacon seen)');
+    maybePostJoin(room);
+    paintRooms(); if (cur === room) paintMsgs();
+  }
+  if (r.conflict) logEvent('ui', 'warn', 'conflicting room beacon ignored (first one wins)');
+  if (r.granted || r.rewrapped || r.recovered) {
+    // Membership is "I am on the roster" — a member's mwrap can anchor a joiner a beat
+    // before the approval grant arrives (the grant is then correctly stale), so do not
+    // key the state off the grant alone.
+    if (room.roster && roleOf(room.roster, room.myEd) && room.joinState !== 'member') {
+      room.joinState = 'member';
+      if (room.vaultR) room.vaultR.joinState = 'member';
+      if (r.granted) {
+        logEvent('crypto', 'info', 'membership granted (roster v' + room.roster.v + ', membership epoch ' + room.mEpoch + ')');
+        toast('Membership approved — you are in');
+      }
+    }
+    memSave(room);
+    if (r.rewrapped || r.recovered) logEvent('crypto', 'info', 'group key updated (membership epoch ' + room.mEpoch + ')');
+    if (r.recovered) { room.recoverAfter = false; toast('Ownership recovered — you are the room owner'); }
+    paintRooms(); if (cur === room) paintMsgs(); membersDialogIfOpen(room);
+  }
+  if (r.recRoster) {
+    logEvent('crypto', 'info', 'recovery: current roster received');
+    if (room.recoverAfter) continueRecovery(room);
+  }
+  if (r.banned) {
+    memSave(room);
+    logEvent('crypto', 'warn', 'this identity was removed from the room (rekey without our key)');
+    toast('You were removed from this room');
+    if (cur === room) paintMsgs();
+  }
+  if (r.wantWrap) respondKeyRequest(room, r.wantWrap);
+  if (r.wantRecWrap) respondRecQuery(room, r.wantRecWrap.to, r.wantRecWrap.kek);
+}
+function maybePostJoin(room) {
+  // A newcomer who just learned the room is v2 (and is not on the roster) knocks.
+  if (!room.v2 || !room.gid || room.recoverAfter) return;
+  if (room.roster && roleOf(room.roster, room.myEd)) { room.joinState = 'member'; return; }
+  if (room.joinState !== 'pending') postGjoin(room);
+}
+// Retry ciphertext that failed to open for lack of a membership-epoch key.
+async function flushDeferred(room) {
+  if (!room.deferred || !room.deferred.length) return;
+  const list = room.deferred; room.deferred = [];
+  logEvent('crypto', 'info', `retrying ${list.length} message(s) now that a key arrived`);
+  for (const raw of list) await handleStream(room, raw);
+}
+// Route one membership statement that arrived inside a sealed message.
+async function handleMemSealed(room, m, x) {
+  if (!room.v2) return;
+  if (x.k === 'mst') {
+    let stmt; try { stmt = JSON.parse(x.d); } catch { return; }
+    await handleMemSealedStmt(room, stmt);
+  } else if (x.k === 'mch') {
+    const done = memChunkAdd(room, x, true);
+    if (done) await handleMemSealedStmt(room, done.stmt);
+  }
+}
+async function handleMemSealedStmt(room, stmt) {
+  const r = await memDispatchSealed(room, stmt, { pub: room.myEd, kek: V.ident.kek });
+  if (!r) return;
+  if (r.roster) { memSave(room); logEvent('ui', 'info', 'roster updated to v' + room.roster.v); if (cur === room) paintMsgs(); membersDialogIfOpen(room); }
+  if (r.rekeyed) { memSave(room); logEvent('crypto', 'info', 'rekey applied (membership epoch ' + room.mEpoch + ')'); await flushDeferred(room); if (cur === room) paintMsgs(); membersDialogIfOpen(room); }
+  if (r.banned) { memSave(room); logEvent('crypto', 'warn', 'removed from the room by an administrator'); toast('You were removed from this room'); if (cur === room) paintMsgs(); }
+}
+const membersDialogIfOpen = room => { const ov = document.querySelector('.ov'); if (ov && ov.dataset.kind === 'members') membersDialog(room); };
+// Persist membership state into the vault record.
+function memSave(room) {
+  const r = room.vaultR; if (!r) return;
+  r.v2 = true; r.gid = room.gid; r.gks = room.gks; r.mEpoch = room.mEpoch;
+  r.roster = room.roster; r.hist = room.hist; r.histH = room.histH;
+  r.pending = room.pending; r.beacon = room.beacon; r.joinState = room.joinState;
+  r.banned = room.banned; r.gate = room.gate;
+  persist();
+}
+
+// ---------- owner/admin actions ----------
+async function approveJoin(room, stmt, oobChecked) {
+  const byR = roleOf(room.roster, room.myEd);
+  if (!canApproveRole(byR)) { toast('Only the owner or an admin can approve'); return; }
+  if (!oobChecked) { toast('Confirm you verified the fingerprint out-of-band first'); return; }
+  if (!await verifyGjoin(room, stmt)) { toast('This request is no longer valid'); dropPending(room, stmt); membersDialog(room); return; }
+  try {
+    const { nr, grant, ros } = await buildApproval(room, stmt.p, { name: V.ident.name, pub: room.myEd, kek: V.ident.kek, signer: V.ident.signer }, V.ident.signer);
+    await postStatement(room, grant, false);      // 1. the newcomer joins (same group key — approval does not rekey)
+    await postStatement(room, ros, true);         // 2. roster update, sealed for current members
+    await applyRos(room, ros);                    // 3. apply our own transition (stream echo will be stale-skipped)
+    dropPending(room, stmt);
+    memSave(room);
+    logEvent('ui', 'info', `approved a join request (roster v${nr.v})`);
+    toast('Join request approved');
+    membersDialog(room);
+    paintRooms();
+  } catch (e) { toast('Approval failed: ' + ((e && e.message) || e)); }
+}
+const dropPending = (room, stmt) => {
+  room.pending = (room.pending || []).filter(x => x.ph !== stmt.ph);
+  if (room.vaultR) { room.vaultR.pending = room.pending; persist(); }
+};
+async function rejectJoin(room, stmt) {
+  dropPending(room, stmt);
+  logEvent('ui', 'info', 'join request rejected');
+  membersDialog(room);
+}
+async function banMember(room, ed) {
+  const target = room.roster.members.find(m => m.ed === ed);
+  if (!target) return;
+  if (!canBanRole(roleOf(room.roster, room.myEd), target.role, ed === room.myEd)) { toast('You cannot ban this member'); return; }
+  if (!confirm(`Ban ${target.name}? A new room key is issued immediately; they cannot read anything sent from now on. They keep messages they already saved.`)) return;
+  try {
+    const res = await buildRekey(room, ed, { name: V.ident.name, pub: room.myEd, kek: V.ident.kek, signer: V.ident.signer }, V.ident.signer);
+    if (!res) { toast('Not allowed'); return; }
+    await applyRekeyLocal(room, res);
+    memSave(room);
+    await postStatement(room, res.rekey, true);    // sealed: only current key holders see it
+    logEvent('crypto', 'info', `member banned; rekeyed to membership epoch ${room.mEpoch}`);
+    toast(`${target.name} banned — room key rotated`);
+    membersDialog(room);
+    if (cur === room) paintMsgs();
+  } catch (e) { toast('Ban failed: ' + ((e && e.message) || e)); }
+}
+async function setRole(room, ed, role) {
+  if (roleOf(room.roster, room.myEd) !== 'owner') { toast('Only the owner can change roles'); return; }
+  const nr = jclone(room.roster);
+  nr.v = nr.v + 1;
+  nr.prev = await rosterHash(room.roster);
+  nr.ts = Date.now();
+  const m = nr.members.find(x => x.ed === ed); if (!m) return;
+  m.role = role;
+  try {
+    const stmt = await memStmt('mros', room.gid, { nr }, V.ident.signer, room.myEd);
+    await postStatement(room, stmt, true);
+    await applyRos(room, stmt);
+    memSave(room);
+    logEvent('ui', 'info', `role changed to ${role}`);
+    membersDialog(room);
+  } catch (e) { toast('Role change failed: ' + ((e && e.message) || e)); }
+}
+// Owner-initiated transfer: the new owner keeps the group key (no rekey — the old owner
+// stays a member). For a compromised device use owner recovery instead (bans + rekeys).
+async function transferOwnership(room, ed) {
+  if (room.roster.owner !== room.myEd || ed === room.myEd) return;
+  if (!confirm('Hand over room ownership to this member? You stay in the room as a regular member. (If your device is compromised, use owner recovery from Settings instead — that bans and rekeys.)')) return;
+  const nr = jclone(room.roster);
+  nr.v = nr.v + 1;
+  nr.prev = await rosterHash(room.roster);
+  nr.ts = Date.now();
+  const t = nr.members.find(x => x.ed === ed); const o = nr.members.find(x => x.ed === room.myEd);
+  if (!t || !o) return;
+  t.role = 'owner'; o.role = 'member'; nr.owner = ed;
+  try {
+    const stmt = await memStmt('mros', room.gid, { nr }, V.ident.signer, room.myEd);
+    await postStatement(room, stmt, true);
+    await applyRos(room, stmt);
+    memSave(room);
+    logEvent('ui', 'info', 'room ownership transferred');
+    toast('Ownership transferred');
+    membersDialog(room);
+    paintRooms();
+  } catch (e) { toast('Transfer failed: ' + ((e && e.message) || e)); }
+}
+
+// ---------- recovery flow (new device with the offline code) ----------
+async function doRecover(code, errEl) {
+  const b = parseRecovery(code);
+  if (!b) { if (errEl) errEl.textContent = 'Not a valid recovery code'; return; }
+  if (rooms.some(r => r.secret === b.s)) { if (errEl) errEl.textContent = 'This room is already open on this device'; return; }
+  let recPub; try { recPub = recPubOf(b.r); } catch { if (errEl) errEl.textContent = 'Damaged recovery code'; return; }
+  const rec = { priv: b.r, pub: recPub, kek: b.k };
+  const r = {
+    name: 'recovered room', secret: b.s, v2: true, gid: b.g, gks: [], mEpoch: 0,
+    roster: null, hist: [], histH: [], pending: [], beacon: null, joinState: 'recovering'
+  };
+  V.vault.rooms.push(r); await persist();
+  const room = await attach(r);
+  rooms.push(room);
+  room.rec = rec; r.rec = rec;
+  room.recoverAfter = true;
+  logEvent('crypto', 'info', 'owner recovery started (asking the room for its roster)');
+  try {
+    await postRecQ(room);
+    toast('Recovery requested — waiting for a member to answer');
+  } catch (e) { if (errEl) errEl.textContent = 'Could not reach the room: ' + ((e && e.message) || e); }
+}
+// Ask any current member for the roster (needed to build the owner-swap statement).
+// Reposted by tick() until someone answers.
+async function postRecQ(room) {
+  if (!room.rec || !room.gid) return;
+  room.lastRecQ = Date.now();
+  try {
+    // advertise the RECOVERY kek: members wrap the roster to it, and only a holder of
+    // the offline recovery code (which carries that key) can open the answer
+    const stmt = await memStmt('mrecq', room.gid, { ts: Date.now(), kek: room.rec.kek.pub },
+      await S.importKey('jwk', room.rec.priv, { name: 'Ed25519' }, false, ['sign']), room.rec.pub);
+    await postStatement(room, stmt, false, room.gate);
+  } catch (e) { logEvent('crypto', 'warn', 'recovery query failed: ' + ((e && e.message) || e)); }
+}
+async function continueRecovery(room) {
+  if (!room.recoverAfter || !room.roster || !room.rec) return;
+  room.recoverAfter = false;
+  try {
+    const res = await buildRecovery(room, { name: V.ident.name, pub: room.myEd, kek: V.ident.kek }, room.rec.priv, room.rec.pub);
+    if (!res) { toast('Recovery not permitted for this room'); return; }
+    await postStatement(room, res.stmt, false, room.gate);   // clear: we cannot seal until the rekey lands
+    const ok = await applyMrec(room, res.stmt, { pub: room.myEd, kek: V.ident.kek });
+    if (!ok) { toast('Recovery apply failed — retry when a member is online'); room.recoverAfter = true; return; }
+    room.joinState = 'member';
+    memSave(room);
+    logEvent('crypto', 'info', `ownership recovered (roster v${room.roster.v}, membership epoch ${room.mEpoch})`);
+    toast('Ownership recovered');
+    paintRooms(); if (cur === room) paintMsgs();
+    select(room);
+  } catch (e) { toast('Recovery failed: ' + ((e && e.message) || e)); room.recoverAfter = true; }
+}
+function recoverDialog() {
+  const inp = h('input', { placeholder: 'VATHURR1:… recovery code' });
+  const err = h('div', { class: 'err' });
+  const ov = modal(h('div', { class: 'logo' }, 'RECOVER ROOM OWNERSHIP'),
+    h('p', { class: 'sub' }, 'Paste the recovery code you stored offline when the room was created. It proves ownership with the recovery key, replaces the lost owner device and rotates the room key. At least one current member must be online once to answer.'),
+    h('label', {}, 'Recovery code'), inp, err,
+    h('div', { class: 'row' },
+      h('button', { class: 'primary', onclick: () => doRecover(inp.value, err) }, 'Recover'),
+      h('button', { onclick: () => ov.remove() }, 'Cancel')));
+  inp.focus();
+}
+
+// ---------- dialogs ----------
+async function fpOfEd(ed) { try { return await fingerprint(unb64(ed)); } catch { return '?'; } }
+async function membersDialog(room) {
+  document.querySelectorAll('.ov').forEach(o => { if (o.dataset.kind === 'members') o.remove(); });
+  if (!room.v2 || !room.roster) {
+    const ov = modal(h('div', { class: 'logo' }, 'LEGACY ROOM'),
+      h('p', { class: 'sub' }, 'This room predates verified membership: anyone with the invite code can read and write, and there is no way to ban anyone. Create a new room to get join approval, roles and cryptographic bans — then re-invite your contacts.'),
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => { ov.remove(); createDialog(); } }, 'New verified room'),
+        h('button', { onclick: () => ov.remove() }, 'Close')));
+    ov.dataset.kind = 'legacy';
+    return;
+  }
+  const myR = roleOf(room.roster, room.myEd);
+  const rows = [];
+  rows.push(h('div', { class: 'sub' }, `roster v${room.roster.v} · membership epoch ${room.mEpoch} · you are ${myR || 'not on the roster'}`));
+  if (room.banned) rows.push(h('div', { class: 'note bad' }, 'Your access was revoked. You cannot read messages sent after the rekey.'));
+  // pending join requests
+  if (canApproveRole(myR) && (room.pending || []).length) {
+    rows.push(h('label', {}, 'Pending join requests'));
+    for (const stmt of room.pending) {
+      const cb = h('input', { type: 'checkbox', style: 'width:auto;min-height:24px;margin-right:8px;vertical-align:middle' });
+      const fp = await fpOfEd(stmt.p.ed);
+      rows.push(h('div', { class: 'pend', style: 'border:1px solid var(--line);border-radius:8px;padding:8px;margin-top:6px' },
+        h('div', {}, h('b', {}, stmt.p.name || 'unidentified requester'), h('span', { class: 'sub' }, ` · requested ${new Date(stmt.p.ts).toLocaleString()}`)),
+        h('div', { class: 'fp', style: 'margin-top:6px' }, fp),
+        h('div', { class: 'note warnbox', style: 'margin-top:6px' }, 'Verify this fingerprint with them through another channel (in person, Signal) BEFORE approving.'),
+        h('div', { class: 'row', style: 'margin-top:8px' },
+          h('label', { style: 'margin:0;display:flex;align-items:center;gap:6px' }, cb, 'I verified this fingerprint out-of-band'),
+          h('button', { class: 'primary', onclick: () => approveJoin(room, stmt, cb.checked) }, 'Approve'),
+          h('button', { onclick: () => rejectJoin(room, stmt) }, 'Reject'))));
+    }
+  }
+  // roster
+  rows.push(h('label', {}, 'Members'));
+  for (const m of room.roster.members) {
+    const isMe = m.ed === room.myEd;
+    const fp = await fpOfEd(m.ed);
+    const acts = [];
+    if (room.roster.owner === room.myEd && !isMe && m.role !== 'owner') {
+      if (m.role === 'member') acts.push(h('button', { class: 'mini', onclick: () => setRole(room, m.ed, 'admin') }, 'Make admin'));
+      if (m.role === 'admin') acts.push(h('button', { class: 'mini', onclick: () => setRole(room, m.ed, 'member') }, 'Demote'));
+      acts.push(h('button', { class: 'mini', onclick: () => transferOwnership(room, m.ed) }, 'Hand over ownership'));
+    }
+    if (!isMe && canBanRole(myR, m.role, false)) acts.push(h('button', { class: 'mini', onclick: () => banMember(room, m.ed) }, 'Ban'));
+    rows.push(h('div', { class: 'mrow', style: 'border-top:1px solid var(--line);padding:8px 0' },
+      h('div', {}, h('b', {}, m.name), isMe ? h('span', { class: 'sub' }, ' (you)') : '', h('span', { class: 'badge', style: 'margin-left:8px' }, m.role)),
+      h('div', { class: 'sub', style: 'font-family:ui-monospace,Menlo,monospace;overflow-wrap:anywhere' }, fp),
+      ...(acts.length ? [h('div', { class: 'row', style: 'margin-top:6px' }, ...acts)] : [])));
+  }
+  if (room.roster.owner === room.myEd && room.rec && room.rec.priv) {
+    rows.push(h('label', {}, 'Owner recovery code'));
+    rows.push(h('div', { class: 'note' }, 'Store this offline (not in this device\'s backup). It lets you replace a lost device and rotate the room key.'));
+    rows.push(h('div', { class: 'row' }, h('button', { onclick: () => copy(recoveryCode(room) || '') }, 'Copy recovery code')));
+  }
+  const ov = modal(h('div', { class: 'logo' }, 'MEMBERS — ' + room.name), ...rows,
+    h('div', { class: 'row' }, h('button', { onclick: () => ov.remove() }, 'Close')));
+  ov.dataset.kind = 'members';
+}
+// </MEMBERSHIP>
 
 // ======================= UI =======================
 const KEY = 'vathur.vault.v1';
@@ -600,10 +1572,18 @@ function exportBackup() {
 }
 
 // ---------- app ----------
+// v2 rooms wrap group keys to the identity's key-encryption key (see newKek). Older
+// vaults were created before identities published one — mint it on first start; persist()
+// needs V, so this runs after V is set.
+async function ensureKek(vault = V.vault) {
+  if (!vault.id.kek) { vault.id.kek = await newKek(); await persist(); }
+}
 async function start(vault, ctx) {
   const signer = await loadSigner(vault.id);
   const pubRaw = unb64(vault.id.pub);
   V = { vault, ctx, ident: { name: vault.name, pub: vault.id.pub, signer }, myFp: await fingerprint(pubRaw) };
+  await ensureKek(vault);        // v2 rooms wrap group keys to the identity's key-encryption key
+  V.ident.kek = vault.id.kek;    // (ensureKek may have just minted it for an older vault)
   rooms = [];
   for (const r of vault.rooms) rooms.push(await attach(r));
   renderApp();
@@ -618,7 +1598,22 @@ async function start(vault, ctx) {
 }
 async function attach(r) {
   const room = Object.assign(await makeRoom(r.secret), { name: r.name, secret: r.secret, msgs: [], seen: new Set(), imgs: new Map(), acks: new Set(), unread: 0, online: false, es: null });
-  connect(room); return room;
+  room.myEd = V.ident.pub;                         // this device's rostered identity
+  // --- membership state (present only for v2 room records) ---
+  room.v2 = !!r.v2; room.gid = r.gid || null; room.gks = r.gks || []; room.mEpoch = r.mEpoch || 0;
+  room.roster = r.roster || null; room.hist = r.hist || []; room.histH = r.histH || [];
+  room.pending = r.pending || []; room.beacon = r.beacon || null; room.joinState = r.joinState || null;
+  room.banned = !!r.banned; room.gate = r.gate || null; room.keysMissing = false;
+  room.vaultR = r;
+  if (r.rec) room.rec = r.rec;                     // recovery identity (exported from Members)
+  if (!room.roster) { room.hist = []; room.histH = []; }
+  else if (room.hist.length && (!Array.isArray(room.histH) || room.histH.length !== room.hist.length)) {
+    room.histH = [];
+    for (const nr of room.hist) room.histH.push(await rosterHash(nr));
+  }
+  connect(room);
+  if (room.v2) { await ensureGate(room); connectGate(room); }
+  return room;
 }
 function connect(room) {
   stopStream(room, true);                    // close a previous stream/poller, if any
@@ -626,7 +1621,10 @@ function connect(room) {
   const url = `${relayBase()}/${room.topic}/sse?since=12h`;
   const es = new EventSource(url); room.es = es;
   logEvent('sse', 'info', 'connecting ' + redactUrl(url));
-  es.onopen = () => { room.online = true; room.esErrs = 0; logEvent('sse', 'info', 'open'); paintStatus(); };
+  es.onopen = () => {
+    room.online = true; room.esErrs = 0; logEvent('sse', 'info', 'open'); paintStatus();
+    if (room.v2) maybePostJoin(room);            // a newcomer knocks as soon as the room stream is up
+  };
   es.onerror = () => {
     room.online = false;
     logEvent('sse', 'warn', 'error');
@@ -688,7 +1686,40 @@ async function handleStream(room, data) {
   let o; try { o = JSON.parse(data); } catch { return; }
   if (o.event !== 'message' || typeof o.message !== 'string') return;
   if (typeof o.id === 'string' && o.id) room.lastId = o.id;   // next poll resumes from here
-  let m; try { m = await open(room, o.message); } catch { return; }   // drop anything that fails auth
+  // --- membership statements: some ride in the clear, some inside sealed messages.
+  // The clear-shape probe runs for every room (including not-yet-v2 joiners, who learn
+  // the room is v2 from the signed beacon itself); v1 envelopes never match the shape.
+  let raw = null;
+  try {
+    const s0 = JSON.parse(o.message);
+    // statements carry by+sig; gch chunk parts are unsigned fragments of one (they are
+    // only meaningful reassembled, and the reassembled statement IS signature-checked)
+    const isStmt = s0 && typeof s0.k === 'string' && (s0.k === 'gch' || (s0.by && s0.sig));
+    if (isStmt && (s0.gid === room.gid || (!room.gid && s0.k === 'mv2'))) raw = s0;
+  } catch { }
+  if (raw && (MEM_PLAIN.has(raw.k) || raw.k === 'gch')) {
+    const dg = 'stmt:' + (raw.k === 'gch' ? raw.id + ':' + raw.i : raw.sig);   // digest guard (seen holds message nonces)
+    if (room.seen.has(dg)) return;
+    room.seen.add(dg);
+    await handleMemPlain(room, raw);
+    return;
+  }
+  let m;
+  try { m = await open(room, o.message); } catch (e) {
+    // v1/v2 mismatch, or a sealed message from a membership epoch we have no key for.
+    // Keep the ciphertext: history replayed before our grant/rekey lands must not be
+    // lost — it is retried once a key arrives (flushDeferred).
+    if (room.v2 && e && (e.message === 'membership' || /unknown membership epoch/.test(e.message || ''))) {
+      signalKeysMissing(room);
+      (room.deferred = room.deferred || []).push(o.message);
+      if (room.deferred.length > 300) room.deferred.shift();
+    }
+    return;   // drop anything that fails auth
+  }
+  if (room.v2 && m.x && typeof m.x.k === 'string' && MEM_SEALED.has(m.x.k)) {   // roster / rekey / chunk statements
+    await handleMemSealed(room, m, m.x);
+    return;
+  }
   room.acks.add(m.nonce);                      // lets a sender confirm its own message arrived, whatever the HTTP reply said
   if (room.seen.has(m.nonce)) return;
   room.seen.add(m.nonce);
@@ -718,6 +1749,7 @@ function renderApp() {
       h('div', { id: 'top' }, h('button', { id: 'menu', onclick: () => $('side').classList.add('open') }, '☰'),
         h('span', { class: 't', id: 'title' }, ''), h('span', { class: 'dot', id: 'dot' }),
         h('button', { onclick: () => cur && inviteDialog(cur) }, 'Invite'),
+        h('button', { onclick: () => cur && membersDialog(cur) }, 'Members'),
         h('button', { onclick: () => cur && relayDialog(cur) }, 'Relay'),
         h('button', { onclick: leave }, 'Leave')),
       h('div', { id: 'msgs' }),
@@ -739,10 +1771,22 @@ function select(r) {
 }
 function paintMsgs() {
   const box = $('msgs'); if (!box) return;
+  const memBanner = (text, bad) => h('div', {
+    style: 'padding:8px 10px;border-radius:8px;margin-bottom:6px;font-size:13px;' +
+      (bad ? 'background:rgba(240,70,70,.15);border:1px solid rgba(240,70,70,.5);'
+           : 'background:rgba(240,180,40,.12);border:1px solid rgba(240,180,40,.45);')
+  }, text);
+  const banners = [];
+  if (cur && cur.v2 && cur.banned) banners.push(memBanner('Your access was revoked. Messages sent after the rekey cannot be read here.', true));
+  else if (cur && cur.v2 && cur.keysMissing) banners.push(memBanner('Messages from a newer membership epoch are locked — a member has been asked for the key.'));
+  else if (cur && cur.v2 && cur.joinState === 'pending' && !(cur.roster && roleOf(cur.roster, cur.myEd)))
+    banners.push(memBanner('Waiting for the owner to approve your join request — ask them to verify your fingerprint in Members.'));
+  const comp = $('comp');
+  if (comp) comp.style.display = (cur && cur.v2 && (cur.banned || cur.keysMissing || (cur.joinState === 'pending' && !(cur.roster && roleOf(cur.roster, cur.myEd))))) ? 'none' : '';
   if (!cur) { box.replaceChildren(h('div', { class: 'empty' }, 'No room yet.', h('br'), 'Create one or join with an invite code.')); return; }
-  if (!cur.msgs.length) { box.replaceChildren(h('div', { class: 'empty' }, 'No messages in the last 12 hours.')); return; }
+  if (!cur.msgs.length) { box.replaceChildren(...banners, h('div', { class: 'empty' }, 'No messages in the last 12 hours.')); return; }
   const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
-  box.replaceChildren(...cur.msgs.map(renderMsg));
+  box.replaceChildren(...banners, ...cur.msgs.map(renderMsg));
   if (stick) box.scrollTop = box.scrollHeight;
 }
 // ---------- reliable network helpers (for unstable connections) ----------
@@ -898,10 +1942,10 @@ const blockedHint = () => isNativeApp()
   : usingHelper()
     ? 'the publish helper is not reachable. Is relay.py running?'
     : 'could not publish. ntfy.sh blocks publishing from web pages: run relay.py and set Settings → Publish helper (see README)';
-async function postOnce(room, body) {
+async function postOnce(room, body, topic) {
   logEvent('outbox', 'info', 'publish attempt');
   let r;
-  try { r = await netPost(`${pubBase()}/${room.topic}`, body); }
+  try { r = await netPost(`${pubBase()}/${topic || room.topic}`, body); }
   catch (e) {
     logEvent('outbox', 'error', 'publish failed: ' + ((e && e.message) || e), { err: (e && e.message) || String(e), native: isNativeApp() });
     if (isNetErr(e) || isNativeApp()) e.message = blockedHint() + ' (' + e.message + ')';
@@ -916,7 +1960,7 @@ async function postOnce(room, body) {
   }
   logEvent('outbox', 'info', 'publish ok', { status: r.status });
 }
-const post = (room, body, maxMs = 120000, onFail = null) => withRetry(() => postOnce(room, body), { maxMs, onFail });
+const post = (room, body, maxMs = 120000, onFail = null, topic = null) => withRetry(() => postOnce(room, body, topic), { maxMs, onFail });
 async function putChunk(room, part, onFail) {
   return withRetry(async () => {
     let r;
@@ -1078,6 +2122,10 @@ function tick() {
     }
     if (e.state === 'ready' && now > e.exp && e.sig && !e.sig.endsWith('true')) { e.node = null; changed = true; }
   }
+  for (const r of rooms) if (r.v2) {                       // membership: keep knock/recovery attempts alive
+    maybeResendJoin(r);
+    if (r.recoverAfter && (!r.lastRecQ || now - r.lastRecQ > 30000)) postRecQ(r);
+  }
   if (changed && cur) paintMsgs();
   document.querySelectorAll('[data-exp]').forEach(el => { el.textContent = fmtLeft(+el.dataset.exp); });
 }
@@ -1202,10 +2250,25 @@ function createDialog() {
     h('div', { class: 'row' }, h('button', {
       class: 'primary', onclick: async e => {
         if (!name.value.trim()) return;
-        const r = { name: name.value.trim(), secret: newSecret() };
+        const r = { name: name.value.trim(), secret: newSecret(), v2: true };   // verified membership from day one
+        // --- v2 bootstrap: identity beacon + initial roster + a recovery key pair ---
+        // (all signed locally; the relay only carries them — no relay changes needed)
+        const gid = b64u(crypto.getRandomValues(new Uint8Array(16)));
+        const gk = b64u(crypto.getRandomValues(new Uint8Array(32)));
+        const rec = newIdentity();
+        r.gid = gid; r.gks = [{ me: 0, gk }]; r.mEpoch = 0;
+        r.roster = {
+          gid, v: 0, mEpoch: 0, owner: V.ident.pub, recovery: rec.pub,
+          members: [{ role: 'owner', ed: V.ident.pub, kek: V.ident.kek.pub, name: String(V.ident.name).slice(0, 32), since: 0, ts: Date.now() }],
+          bans: [], prev: null, ts: Date.now()
+        };
+        r.hist = [r.roster]; r.histH = [await rosterHash(r.roster)];
+        r.pending = []; r.beacon = null; r.joinState = null; r.banned = false;
+        r.rec = { priv: rec.priv, pub: rec.pub, kek: rec.kek };   // offline owner recovery (exported from Members)
         V.vault.rooms.push(r); await persist();
         const room = await attach(r); rooms.push(room);
         document.querySelector('.ov').remove(); select(room); inviteDialog(room);
+        postBeacon(room);   // creation beacon: pins the owner for joining clients
       }
     }, 'Create')));
   name.focus();
@@ -1233,7 +2296,9 @@ function inviteDialog(room) {
   const code = 'VATHUR1:' + room.secret;
   const web = /^https?:/.test(location.protocol) ? location.origin + location.pathname + '#join=' + room.secret : null;
   modal(h('div', { class: 'logo' }, 'INVITE'),
-    h('p', { class: 'sub' }, 'Anyone with this code can read and write in the room. Send it over a channel you already trust (in person, Signal), never in the room itself.'),
+    h('p', { class: 'sub' }, room.v2
+      ? 'This code only lets someone REQUEST access: they knock on the join queue, and you approve them in Members after verifying their fingerprint out of band. It never grants message keys by itself. Send it over a channel you already trust (in person, Signal), never in the room itself.'
+      : 'Anyone with this code can read and write in the room. Send it over a channel you already trust (in person, Signal), never in the room itself.'),
     h('div', { class: 'fp' }, code),
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => copy(code) }, 'Copy code'),
       ...(web ? [h('button', { onclick: () => copy(web) }, 'Copy link')] : [])));
@@ -1253,8 +2318,12 @@ async function testRelay(room, out) {
     catch (e) { helperOk = false; lines.push(`✗ 2. Publish helper at ${pub}: ${e.message}. Start it with: python3 relay.py`); }
     show();
   } else lines.push(isNativeApp() ? '– 2. Publish helper: not needed in the app (publishing goes through the native HTTP stack)' : '– 2. No publish helper set (posting directly to the relay)');
-  let status = '';
+  let status = '', skipped = false;
   if (helperOk) {
+    if (room.v2 && !(room.roster && roleOf(room.roster, room.myEd))) {
+      skipped = true;   // no group key yet: seal() would throw 'membership' before we even post
+      lines.push('– 3. Publish: skipped — you are not on the roster yet (the ping is sealed with the group key you get after approval).');
+    } else {
     const raw = await seal(room, '', V.ident, Date.now(), { k: 'ping' }), nonce = JSON.parse(raw).n;   // a ping every client silently drops
     t0 = performance.now();
     try {
@@ -1263,9 +2332,11 @@ async function testRelay(room, out) {
       if (!r.ok) lines.push(`✗ 3. Publish: HTTP ${r.status}`);
       else { sent = await waitAck(room, nonce, 8000); lines.push(sent ? `✓ 3. Publish, and it came back on your live stream (${ms(t0)} ms)` : '✗ 3. Publish accepted, but it never came back on your live stream (stream down?)'); }
     } catch (e) { lines.push(`✗ 3. Publish: ${e.message}`); }
+    }
   }
   show();
-  const verdict = !reach ? 'Result: cannot reach the relay. Check your internet/VPN.'
+  const verdict = skipped ? 'Result: membership pending — approve the join in Members first, then run the test again.'
+    : !reach ? 'Result: cannot reach the relay. Check your internet/VPN.'
     : sent ? 'Result: all good. Sending should work.'
     : usingHelper() && !helperOk ? 'Result: the publish helper is not running or the address is wrong. Run relay.py and check Settings → Publish helper.'
     : isNativeApp() && (status === '403' || !status) ? 'Result: reading works but the relay refused the app\'s publish (HTTP 403). ntfy.sh may have changed its rules again — check the ntfy docs ("Publishing from a website") or use your own ntfy server.'
@@ -1339,6 +2410,9 @@ function settings() {
       ? [h('div', { class: 'note' }, 'Publish helper: not needed in the app — the app talks to the relay directly. (relay.py is only for the web build.)')]
       : [h('label', {}, 'Publish helper (needed for ntfy.sh, see README)'), pub]),
     h('label', {}, 'Your fingerprint'), h('div', { class: 'fp' }, V.myFp),
+    h('label', {}, 'Lost a device?'),
+    h('div', { class: 'row' }, h('button', { onclick: () => { const o = document.querySelector('.ov'); o && o.remove(); recoverDialog(); } }, 'Recover room ownership'),
+      h('div', { class: 'note', style: 'flex:1' }, 'With the recovery code you exported from Members: replace a lost owner device and rotate the room key.')),
     h('div', { class: 'row' },
       h('button', {
         class: 'primary', onclick: async () => {
@@ -1351,7 +2425,7 @@ function settings() {
             V.vault.pub = p;
           }
           const changed = s !== V.vault.server; V.vault.server = s; await persist();
-          if (changed) { logEvent('ui', 'info', 'relay server changed'); rooms.forEach(r => connect(r)); }
+          if (changed) { logEvent('ui', 'info', 'relay server changed'); rooms.forEach(r => { connect(r); if (r.v2 && r.roster) { stopGate(r); connectGate(r); } }); }
           document.querySelector('.ov').remove(); toast('Saved');
         }
       }, 'Save'),
@@ -1362,6 +2436,7 @@ function settings() {
 }
 async function leave() {
   if (!cur || !confirm(`Leave "${cur.name}" on this device? You can rejoin with the invite code.`)) return;
+  stopGate(cur);                       // stop the membership gate listener too
   stopStream(cur);
   cur.imgs.forEach(e => e.objUrl && URL.revokeObjectURL(e.objUrl));
   V.vault.rooms = V.vault.rooms.filter(r => r.secret !== cur.secret);

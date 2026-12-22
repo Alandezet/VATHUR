@@ -17,6 +17,7 @@ Messages travel through a public [ntfy](https://ntfy.sh) relay, but the relay on
 - **Unstable connections.** A sent message appears immediately as "⏳ sending…" and is retried automatically with growing delays (up to 10 minutes, and again when the browser comes back online). Unsent messages are kept encrypted in your vault, so they survive a reload and go out when the network returns. Retries can't cause duplicates (every message has a unique nonce and receivers drop repeats). Images are encrypted, cut into 128 KB parts and uploaded one at a time, each part retrying on its own; receivers download part by part with retries too, and see "part 2 of 5" progress. All requests have timeouts so a dead connection can't hang the app. If it still fails, tap **Relay → Test connection** to see whether the server is reachable and whether sending works.
 - **Relay inspector.** The **Relay** button in a room shows the ntfy server and the room's topic, with copy / open-in-ntfy / curl shortcuts, plus the raw envelopes the relay is holding and a live check that none of them contain a username or message text in the clear. It never shows keys or the room secret. Use it to confirm for yourself what an observer sees (only `v,e,n,c,p,s` with random-looking base64).
 - **Verification.** Tap a name to see the sender's fingerprint, compare it out-of-band, and mark them verified. Callsigns are pinned per room on first sight and flagged if the key changes.
+- **Verified membership (new rooms are "v2").** The invite no longer grants anything by itself: it only lets someone *knock* on a separate gate topic. Their request shows up in **Members** with a big fingerprint — you compare it out-of-band (in person, Signal) and tick a checkbox before **Approve** unlocks. Approving wraps the room's group key to the joiner's key-encryption key and posts a signed, hash-chained roster update; nobody can read or post without first being on the roster. Roles: owner, admin, member (admins can approve joins and ban plain members; only the owner changes roles or bans admins; nobody can ban the owner). **Ban** issues a fresh group key wrapped to every remaining member and bumps the membership epoch — the banned identity can't read anything sent afterwards, can't rejoin (their key is in the signed bans list), can't inject and can't impersonate. Every room also has an offline **recovery code** (Settings → Recover room ownership, exported from Members) that replaces a lost owner device and rotates the key. Legacy rooms created before this feature keep working as before (see the note in Members).
 
 ## Threat model (honest version)
 
@@ -24,7 +25,7 @@ Protects against: the relay operator and network observers reading messages; out
 
 Does **not** provide:
 - **Forward secrecy.** Anyone who gets the room secret can decrypt everything captured, past and future. Rotate by making a new room if an invite leaks.
-- **Per-member revocation.** Everyone with the code shares one secret. Removing someone means starting a new room.
+- **Per-member revocation on legacy (v1) rooms.** Everyone with the code shares one secret; removing someone means starting a new room. On v2 rooms a ban rotates the group key, so the banned member loses access to everything *from the ban onwards* — but they keep the keys (and messages) they already had, and there is still no forward secrecy for the room secret itself.
 - **Metadata privacy.** The relay sees your IP and message timing. Use a VPN/Tor and/or self-host ntfy (Settings → server) if that matters.
 - **Protection from a compromised device or a modified copy of this file.** Verify the file hash below before trusting a copy someone sent you.
 - **Hard guarantees on identity.** A new member's key is trusted on first sight until you verify the fingerprint.
@@ -44,6 +45,14 @@ then open **http://127.0.0.1:8787/** in your browser. relay.py serves `vathur.ht
 If you prefer to open `vathur.html` as a file, run `relay.py` and put `http://127.0.0.1:8787` into **Settings → Publish helper**. Own ntfy server? Leave the helper blank; self-hosted ntfy has no such block (`python3 relay.py --upstream https://your.server` works too).
 
 Images are uploaded the same way. ntfy.sh limits: 250 messages/day, 2 MB per file, 20 MB of uploads per visitor. **Relay → Test connection** checks read side, helper and a real send.
+
+## Membership statements and relay limits (no relay.py changes)
+
+Everything the membership feature publishes rides the **existing** `vathur-<32 hex>` topics — there is no relay change, no topic rotation in this version:
+
+- **Two topics per room.** The normal room topic carries chat plus signed statements (approvals, roster updates, rekeys, key requests). A second topic derived from the same secret (`HKDF … 'vathur/v1/gate'`) is the join queue: knock requests go there, and every rostered client listens to it. Both look like ordinary `vathur-<32hex>` topics to the relay.
+- **ntfy's 4 KB message cap.** Statements are capped at 2000 payload bytes per message; anything larger is split into numbered parts (`gch` in the clear, `mch` inside a sealed message) and reassembled by receivers. The envelope stays under ntfy's 4 KB limit. Approval grants chunk once rosters grow past a few members (this is normal, not an error).
+- **Availability / DoS, honestly.** Anyone who knows a topic can flood it with junk; receivers ignore anything that fails a signature or roster check, and join requests are deduplicated per applicant, but the relay's bandwidth and ntfy's rate limits (e.g. 250 messages/day on ntfy.sh) still apply — a noisy topic costs real quota. The gate listener reconnects with backoff (15 → 30 → 60 → 120 s) instead of hammering; join knocks and key requests are re-sent at most once a minute. Membership statements never carry your callsign in the clear (the relay only sees keys and sizes), and there is no forwarding between rooms.
 
 ## Android app
 
