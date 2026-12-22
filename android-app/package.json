@@ -1,0 +1,12 @@
+{
+  "name": "vathur-android",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Capacitor Android project for VATHUR. Dependencies are installed once at the repo root (single lockfile); these declarations tell the Capacitor CLI which plugins to wire into the Android build.",
+  "dependencies": {
+    "@capacitor/android": "6.2.4",
+    "@capacitor/core": "6.2.4",
+    "@capacitor/keyboard": "6.0.4",
+    "@capacitor/share": "6.0.4"
+  }
+}
