@@ -1,0 +1,18 @@
+{
+  "appId": "app.vathur.messenger",
+  "appName": "VATHUR",
+  "webDir": "www",
+  "backgroundColor": "#0b0d10",
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "CapacitorHttp": {
+      "enabled": true
+    },
+    "Keyboard": {
+      "resize": "body"
+    }
+  }
+}

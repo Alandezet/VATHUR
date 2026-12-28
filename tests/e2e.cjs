@@ -77,10 +77,39 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
     await p.fill('input[placeholder="repeat passphrase"]', pw);
     await p.click('text=Create vault'); await p.waitForSelector('#app');
   };
-  const join = async (p, code) => {
+  // v2 rooms: the invite only knocks. The joiner waits in "pending", then the owner
+  // approves in Members — Approve is gated behind the out-of-band fingerprint checkbox.
+  const roomState = (p, want) => p.waitForFunction(w => { const r = rooms.find(x => x.name === 'r'); return r && r.joinState === w; }, want, { timeout: 20000 });   // NB: window.rooms is the #rooms div
+  const join = async (p, code, owner) => {
     await p.click('footer >> text=Join'); await p.fill('input[placeholder^="room name"]', 'r');
     await p.fill('input[placeholder^="invite"]', code); await p.click('button.primary:has-text("Join")');
     await p.waitForSelector('#title:has-text("r")');
+    await roomState(p, 'pending');                       // the knock went out (or is in flight)
+    if (owner) {
+      await owner.click('#top >> text=Members');
+      await owner.waitForSelector('.ov .pend', { timeout: 20000 });
+      await owner.locator('.ov .pend input[type=checkbox]').first().check();
+      await owner.locator('.ov .pend button:has-text("Approve")').first().click();
+      await owner.waitForSelector('.ov .pend', { state: 'detached', timeout: 20000 });
+      await owner.evaluate(() => document.querySelectorAll('.ov').forEach(o => o.remove()));
+    }
+    try {
+      await roomState(p, 'member');                      // grant applied: roster + group key in hand
+    } catch (e) {
+      console.log('JOIN DEBUG (not a member):', JSON.stringify(await p.evaluate(() => {
+        const r = rooms.find(x => x.name === 'r') || {};
+        return { joinState: r.joinState, v2: r.v2, gid: r.gid, keysMissing: r.keysMissing, deferred: (r.deferred || []).length, rosterV: r.roster && r.roster.v, hist: r.hist.length, gks: r.gks.length, beacon: !!r.beacon, gate: r.gate, es: !!r.es, online: r.online, polling: r.polling, esErrs: r.esErrs, ready: r.es && r.es.readyState, lastJoinPost: r.lastJoinPost, log: (window.LOG || LOG).filter(x => x.area !== 'sse').slice(-10).map(x => x.area + ':' + x.msg) };
+      })), 'A pending:', JSON.stringify(await owner.evaluate(() => ({ pend: (rooms[0].pending || []).map(x => x.ph && x.ph.slice(0, 8)), rosterV: rooms[0].roster && rooms[0].roster.v, log: (window.LOG || LOG).filter(x => x.area !== 'sse').slice(-12).map(x => x.area + ':' + x.msg), toasts: [...document.querySelectorAll('.toast, .tst')].map(t => t.textContent) }))));
+      console.log('RELAY LOG:', JSON.stringify({
+        roomTopic: await p.evaluate(() => rooms[0].topic),
+        grants: log.filter(l => l[1].includes('mgrant')).map(l => l[0]),
+        ros: log.filter(l => l[1].includes('"mros"')).map(l => l[0]),
+        mwraps: log.filter(l => l[1].includes('mwrap')).map(l => l[0]),
+        last5: log.slice(-5).map(l => l[0].slice(0, 14) + ' | ' + l[1].slice(0, 90))
+      }));
+      throw e;
+    }
+    await p.waitForSelector('#comp', { state: 'visible', timeout: 20000 });
   };
   const text = (p, sel) => p.locator(sel).first().textContent();
 
@@ -88,7 +117,7 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   await A.click('text=New room'); await A.fill('input[placeholder^="room name"]', 'r'); await A.click('button:has-text("Create")');
   await A.waitForSelector('.fp'); const code = await text(A, '.fp');
   await A.evaluate(() => document.querySelectorAll('.ov').forEach(o => o.remove()));
-  const B = await newPage(await newCtx(), 'B'); await signup(B, 'wraith', 'another long passphrase'); await useHelper(B); await join(B, code);
+  const B = await newPage(await newCtx(), 'B'); await signup(B, 'wraith', 'another long passphrase'); await useHelper(B); await join(B, code, A);
 
   // a big noisy test image
   const dataUrl = await A.evaluate(() => {
@@ -185,7 +214,7 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
 
   // ---- tampered file ----
   state.tamper = true;
-  const C = await newPage(await newCtx(), 'C'); await signup(C, 'cipher', 'yet another passphrase'); await useHelper(C); await join(C, code);
+  const C = await newPage(await newCtx(), 'C'); await signup(C, 'cipher', 'yet another passphrase'); await useHelper(C); await join(C, code, A);
   await C.waitForSelector('.m .note.bad:has-text("could not be verified")', { timeout: 20000 });
   ok(true, 'a modified file from the relay fails verification and is never displayed');
   ok(await C.locator('.m img.pic').count() === 0, 'tampered image is not rendered');
@@ -193,12 +222,12 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
 
   // ---- relay expiry (404) ----
   files.clear();
-  const D = await newPage(await newCtx(), 'D'); await signup(D, 'echo', 'a fourth long passphrase'); await useHelper(D); await join(D, code);
+  const D = await newPage(await newCtx(), 'D'); await signup(D, 'echo', 'a fourth long passphrase'); await useHelper(D); await join(D, code, A);
   await D.waitForSelector('.m .note.bad:has-text("expired")', { timeout: 20000 });
   ok(true, 'relay 404 (deleted after 3h) shows "expired"');
 
   // ---- offline + reload: the unsent message is kept (encrypted in the vault) and delivered later ----
-  const E = await newPage(await newCtx(), 'E'); await signup(E, 'nomad', 'fifth long passphrase'); await useHelper(E); await join(E, code);
+  const E = await newPage(await newCtx(), 'E'); await signup(E, 'nomad', 'fifth long passphrase'); await useHelper(E); await join(E, code, A);
   state.failPosts = 100000;
   await E.fill('#inp', 'typed while offline'); await E.press('#inp', 'Enter');
   await E.waitForSelector('.m .h span:has-text("retrying")', { timeout: 10000 });
@@ -214,7 +243,8 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   ok(await E.evaluate(() => Object.keys(V.vault.outbox || {}).length) === 0, 'outbox is emptied after delivery');
 
   // ---- no helper set: ntfy.sh refuses browser publishes, the app must say so clearly and recover once a helper is set ----
-  const F = await newPage(await newCtx(), 'F'); await signup(F, 'drifter', 'sixth long passphrase'); await join(F, code);
+  const F = await newPage(await newCtx(), 'F'); await signup(F, 'drifter', 'sixth long passphrase'); await useHelper(F); await join(F, code, A);
+  await F.evaluate(async () => { V.vault.pub = ''; await persist(); });   // no helper: ntfy.sh refuses browser publishes
   const bp0 = browserPublishes.length;
   await F.fill('#inp', 'blocked at first'); await F.press('#inp', 'Enter');
   await F.waitForSelector('.m .h span.wn', { timeout: 20000 });
@@ -239,7 +269,7 @@ const ok = (c, n) => { c ? pass++ : fail++; console.log((c ? 'PASS ' : 'FAIL ') 
   // ---- helper serves the app itself: zero config ----
   const G = await newPage(await newCtx(), 'G');           // (file page, only to get a context)
   await G.goto(HELPER + '/');
-  await signup(G, 'solo', 'seventh long passphrase'); await join(G, code);
+  await signup(G, 'solo', 'seventh long passphrase'); await join(G, code, A);
   ok(await G.evaluate(() => autoPub) === HELPER && await G.evaluate(() => !V.vault.pub), 'app served by relay.py auto-detects the helper (nothing to configure)');
   await G.fill('#inp', 'zero config hello'); await G.press('#inp', 'Enter');
   await A.waitForSelector('.m .x:has-text("zero config hello")', { timeout: 30000 });

@@ -1,0 +1,138 @@
+name: Android
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write   # lets the build post the Gradle failure log on the PR
+
+jobs:
+  # ---------------------------------------------------------------- tests
+  # crypto + networking/report unit tests, the browser e2e test and the
+  # responsive layout checks. The redaction test fails this job (and the
+  # whole workflow) if a secret ever reaches the report or the log.
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run e2e
+      - run: npm run responsive
+      - name: Upload responsive screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: responsive-screenshots
+          path: test-artifacts/responsive/
+          if-no-files-found: ignore
+
+  # ------------------------------------------------------- debug apk
+  build-debug:
+    name: Build debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - run: npm run sync
+      - name: Capacitor sync
+        run: npm run cap:sync
+      - name: Build debug APK
+        working-directory: android-app/android
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+      - name: Publish Gradle failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f "$RUNNER_TEMP/gradle.log" ]; then
+            { echo "<details><summary>Gradle output (tail)</summary>"; echo; echo '```'; tail -n 250 "$RUNNER_TEMP/gradle.log"; echo '```'; echo "</details>"; } > "$RUNNER_TEMP/fail-comment.md"
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              gh pr comment "${{ github.event.pull_request.number }}" --body-file "$RUNNER_TEMP/fail-comment.md" || true
+            fi
+            cat "$RUNNER_TEMP/fail-comment.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: android-app/android/app/build/outputs/apk/debug/app-debug.apk
+
+  # ---------------------------------------------------- release apk
+  # Runs only when all four signing secrets are configured. The keystore is
+  # decoded from KEYSTORE_BASE64 at build time (see app/build.gradle) and is
+  # never committed to the repository.
+  check-secrets:
+    name: Check signing secrets
+    runs-on: ubuntu-latest
+    outputs:
+      has-secrets: ${{ steps.check.outputs.has-secrets }}
+    steps:
+      - id: check
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "has-secrets=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-secrets=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets are missing — the signed release job will be skipped."
+          fi
+
+  build-release:
+    name: Build signed release APK
+    needs: check-secrets
+    if: needs.check-secrets.outputs.has-secrets == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - run: npm ci
+      - run: npm run sync
+      - name: Capacitor sync
+        run: npm run cap:sync
+      - name: Build signed release APK
+        working-directory: android-app/android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: android-app/android/app/build/outputs/apk/release/app-release.apk
